@@ -1,6 +1,7 @@
 package com.warroom.museholder
 
 import android.os.Bundle
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -9,10 +10,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.zIndex
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.mozilla.geckoview.GeckoRuntime
@@ -95,7 +94,7 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun sendToMuse(index: Int, prompt: String): String {
         val port = ports[index]
-            ?: return "[Muse ${index + 1} belum terhubung. Coba buka tab Muse ${index + 1} dan refresh halamannya]"
+            ?: return "[Muse ${index + 1} belum terhubung. Buka tab Muse ${index + 1} dulu sampai halaman chat tampil]"
 
         val deferred = CompletableDeferred<String>()
         pendingReplies[index] = deferred
@@ -120,6 +119,7 @@ fun WarRoomApp(
     onSendToMuse: suspend (Int, String) -> String
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
+    var relayMuseIndex by remember { mutableIntStateOf(0) }
     val tabs = listOf("War Room", "Muse 1", "Muse 2", "Muse 3")
     var commandInput by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("Siap menerima perintah") }
@@ -127,6 +127,16 @@ fun WarRoomApp(
     val chatFeed = remember { mutableStateListOf<ChatItem>() }
     val scope = rememberCoroutineScope()
     var activeJob by remember { mutableStateOf<Job?>(null) }
+
+    val targetIndex = if (selectedTab in 1..3) selectedTab - 1 else relayMuseIndex
+    val targetSession = sessions[targetIndex]
+
+    // Hanya aktifkan 1 sesi Muse pada satu waktu agar HP tidak ngelag
+    LaunchedEffect(targetIndex) {
+        sessions.forEachIndexed { idx, s ->
+            s.setActive(idx == targetIndex)
+        }
+    }
 
     Scaffold(
         modifier = Modifier
@@ -147,22 +157,33 @@ fun WarRoomApp(
         }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-            // Semua 3 layar Muse tetap aktif di latar belakang agar skrip kurir tidak tidur
-            sessions.forEachIndexed { idx, session ->
-                val isVisible = selectedTab == idx + 1
-                AndroidView(
-                    factory = { ctx -> GeckoView(ctx).apply { setSession(session) } },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .alpha(if (isVisible) 1f else 0f)
-                        .zIndex(if (isVisible) 2f else 0f)
-                )
-            }
+            // Hanya 1 GeckoView agar ringan dan keyboard tidak bentrok
+            AndroidView(
+                factory = { ctx ->
+                    GeckoView(ctx).apply {
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        setSession(targetSession)
+                    }
+                },
+                update = { view ->
+                    if (view.session != targetSession) {
+                        if (view.session != null) view.releaseSession()
+                        view.setSession(targetSession)
+                    }
+                    val showWeb = selectedTab != 0
+                    view.visibility = if (showWeb) View.VISIBLE else View.INVISIBLE
+                    view.isFocusable = showWeb
+                    view.isFocusableInTouchMode = showWeb
+                    if (showWeb) view.requestFocus()
+                },
+                modifier = Modifier.fillMaxSize()
+            )
 
-            // Layar War Room
+            // Layar War Room tampil di depan saat tab 0 dipilih
             if (selectedTab == 0) {
                 Surface(
-                    modifier = Modifier.fillMaxSize().zIndex(3f),
+                    modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
                     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
@@ -218,7 +239,9 @@ fun WarRoomApp(
 
                                             for (round in 1..rounds) {
                                                 for (i in 0..2) {
+                                                    relayMuseIndex = i
                                                     statusText = "Ronde $round: Menunggu Muse ${i + 1} menjawab..."
+                                                    delay(800)
                                                     val prompt = "[War Room Ronde $round] $lastSpeaker berkata: \"$lastMessage\". Berikan tanggapan singkatmu."
                                                     val reply = onSendToMuse(i, prompt)
                                                     chatFeed.add(ChatItem("Muse ${i + 1}", reply))
