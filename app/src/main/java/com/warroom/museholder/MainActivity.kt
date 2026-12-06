@@ -45,7 +45,7 @@ import org.mozilla.geckoview.WebExtension
 import java.io.File
 
 data class AttachmentItem(
-    val type: String, // "image" atau "file"
+    val type: String,
     val name: String,
     val url: String = "",
     val localPath: String = ""
@@ -73,9 +73,7 @@ data class MuseProfile(
 
 data class SavedWarRoomState(
     val messages: List<ChatItem> = emptyList(),
-    val isTaskRunning: Boolean = false,
-    val currentRound: Int = 1,
-    val lastTriggerText: String = ""
+    val pendingQueue: List<Int> = emptyList()
 )
 
 private const val STATE_FILE_NAME = "warroom_state.json"
@@ -83,9 +81,7 @@ private const val STATE_FILE_NAME = "warroom_state.json"
 private fun saveWarRoomState(
     context: Context,
     messages: List<ChatItem>,
-    isTaskRunning: Boolean,
-    currentRound: Int,
-    lastTriggerText: String
+    pendingQueue: List<Int>
 ) {
     try {
         val arr = JSONArray()
@@ -106,10 +102,11 @@ private fun saveWarRoomState(
                 put("attachments", attArr)
             })
         }
+        val queueArr = JSONArray()
+        pendingQueue.forEach { queueArr.put(it) }
+
         val root = JSONObject().apply {
-            put("isTaskRunning", isTaskRunning)
-            put("currentRound", currentRound)
-            put("lastTriggerText", lastTriggerText)
+            put("pendingQueue", queueArr)
             put("messages", arr)
         }
         File(context.filesDir, STATE_FILE_NAME).writeText(root.toString())
@@ -148,11 +145,17 @@ private fun loadWarRoomState(context: Context): SavedWarRoomState {
                 )
             )
         }
+
+        val queueArr = root.optJSONArray("pendingQueue") ?: JSONArray()
+        val queue = mutableListOf<Int>()
+        for (i in 0 until queueArr.length()) {
+            val idx = queueArr.optInt(i, -1)
+            if (idx in 0..2) queue.add(idx)
+        }
+
         SavedWarRoomState(
             messages = list,
-            isTaskRunning = root.optBoolean("isTaskRunning", false),
-            currentRound = root.optInt("currentRound", 1),
-            lastTriggerText = root.optString("lastTriggerText", "")
+            pendingQueue = queue
         )
     } catch (_: Exception) {
         SavedWarRoomState()
@@ -184,6 +187,36 @@ private fun exportLocalFileToDownloads(context: Context, localPath: String, file
     } catch (e: Exception) {
         "Gagal menyimpan: ${e.message}"
     }
+}
+
+/**
+ * Jika Commander memakai @Nama (misal @Albedo / @Demiurge), hanya Muse yang di-tag yang membalas.
+ * Jika tidak memakai @, semua 3 Muse mendapat jatah balas 1 kali (urut sesuai nama yang disebut jika ada).
+ */
+private fun resolveReplyQueue(text: String, profiles: List<MuseProfile>): Pair<List<Int>, Boolean> {
+    val lower = text.lowercase()
+    val tagged = profiles.indices
+        .mapNotNull { idx ->
+            val pos = lower.indexOf("@${profiles[idx].name.lowercase()}")
+            if (pos >= 0) idx to pos else null
+        }
+        .sortedBy { it.second }
+        .map { it.first }
+
+    if (tagged.isNotEmpty()) {
+        return tagged to true
+    }
+
+    val mentioned = profiles.indices
+        .mapNotNull { idx ->
+            val pos = lower.indexOf(profiles[idx].name.lowercase())
+            if (pos >= 0) idx to pos else null
+        }
+        .sortedBy { it.second }
+        .map { it.first }
+
+    val remaining = profiles.indices.filterNot { it in mentioned }
+    return (mentioned + remaining) to false
 }
 
 class MainActivity : ComponentActivity() {
@@ -294,9 +327,9 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun sendToMuse(index: Int, prompt: String, anchor: String): MuseReply {
         var waited = 0
-        while (ports[index] == null && waited < 30_000) {
-            delay(500)
-            waited += 500
+        while (ports[index] == null && waited < 25_000) {
+            delay(300)
+            waited += 300
         }
 
         val port = ports[index]
@@ -318,20 +351,6 @@ class MainActivity : ComponentActivity() {
         return withTimeoutOrNull(95_000L) { deferred.await() }
             ?: MuseReply("[Tidak merespons dalam 95 detik]")
     }
-}
-
-private fun determineSpeakingOrder(text: String, profiles: List<MuseProfile>): List<Int> {
-    val lower = text.lowercase()
-    val mentioned = profiles.indices
-        .mapNotNull { idx ->
-            val pos = lower.indexOf(profiles[idx].name.lowercase())
-            if (pos >= 0) idx to pos else null
-        }
-        .sortedBy { it.second }
-        .map { it.first }
-
-    val remaining = profiles.indices.filterNot { it in mentioned }
-    return mentioned + remaining
 }
 
 @Composable
@@ -374,13 +393,11 @@ fun WarRoomApp(
     var commandInput by remember { mutableStateOf("") }
     var statusText by remember {
         mutableStateOf(
-            if (initialState.isTaskRunning) "Melanjutkan tugas tertunda..."
-            else "Siap menerima perintah"
+            if (initialState.pendingQueue.isNotEmpty()) "Melanjutkan sisa balasan tertunda..."
+            else "Siap. Ketik perintah atau pakai @Nama untuk panggil khusus"
         )
     }
-    var isRunning by remember { mutableStateOf(initialState.isTaskRunning) }
-    var currentRound by remember { mutableIntStateOf(initialState.currentRound) }
-    var lastTrigger by remember { mutableStateOf(initialState.lastTriggerText) }
+    var isRunning by remember { mutableStateOf(initialState.pendingQueue.isNotEmpty()) }
     val chatFeed = remember {
         mutableStateListOf<ChatItem>().apply { addAll(initialState.messages) }
     }
@@ -398,90 +415,96 @@ fun WarRoomApp(
         }
     }
 
+    // Auto-scroll HANYA jika user sudah berada di paling bawah (tidak mengganggu saat membaca di atas)
     LaunchedEffect(chatFeed.size) {
         if (chatFeed.isNotEmpty()) {
-            listState.animateScrollToItem(chatFeed.size - 1)
-        }
-    }
-
-    fun persist(running: Boolean = isRunning, round: Int = currentRound, trigger: String = lastTrigger) {
-        saveWarRoomState(
-            context = context,
-            messages = chatFeed.toList(),
-            isTaskRunning = running,
-            currentRound = round,
-            lastTriggerText = trigger
-        )
-    }
-
-    fun startContinuousDiscussion(startRound: Int, triggerText: String) {
-        activeJob?.cancel()
-        isRunning = true
-        currentRound = startRound
-        lastTrigger = triggerText
-        persist(running = true, round = startRound, trigger = triggerText)
-
-        activeJob = scope.launch {
-            var round = startRound
-            var latestText = triggerText
-
-            while (isActive) {
-                currentRound = round
-                val order = determineSpeakingOrder(latestText, profiles)
-                for (i in order) {
-                    if (!isActive) break
-                    val profile = profiles[i]
-                    relayMuseIndex = i
-                    statusText = "Ronde $round: ${profile.name} (${profile.role}) sedang merespons..."
-                    delay(1000)
-
-                    val recentHistory = chatFeed.takeLast(10)
-                        .joinToString("\n\n") { msg ->
-                            val attNote = if (msg.attachments.isNotEmpty()) {
-                                "\n[Lampiran: ${msg.attachments.joinToString { it.name }}]"
-                            } else ""
-                            "${msg.sender}: ${msg.text}$attNote"
-                        }
-
-                    val anchor = "Tulis balasan atau hasil kerjamu langsung sebagai ${profile.name}:"
-                    val prompt = buildString {
-                        appendLine("[Grup Diskusi War Room]")
-                        appendLine("Anggota: Commander (Pemimpin), Albedo (Eksekutor), Demiurge (Strategi), Sebastian (Kualitas).")
-                        appendLine("Peranmu (${profile.name}): ${profile.directive}")
-                        appendLine()
-                        appendLine("Riwayat obrolan grup terbaru:")
-                        appendLine(recentHistory)
-                        appendLine("---")
-                        appendLine("ATURAN WAJIB:")
-                        appendLine("1. Dilarang hanya menjawab 'siap', 'saya sependapat', atau 'akan saya siapkan'.")
-                        appendLine("2. Jika ada tugas/permintaan hasil (teks, foto, atau file), LANGSUNG buat dan kirimkan hasilnya di pesan ini agar rekan lain bisa langsung meninjaunya.")
-                        appendLine("3. Tanggapi, kritik, atau sempurnakan langsung pesan/hasil dari rekan sebelumnya seperti diskusi tim sungguhan.")
-                        append(anchor)
-                    }
-
-                    val reply = onSendToMuse(i, prompt, anchor)
-                    if (!isActive) break
-
-                    chatFeed.add(ChatItem(profile.name, profile.role, reply.text, reply.attachments))
-                    latestText = reply.text
-                    lastTrigger = reply.text
-                    persist(running = true, round = round, trigger = reply.text)
-                    delay(1500)
-                }
-                round++
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val nearBottom = chatFeed.size <= 2 || lastVisible >= chatFeed.size - 3
+            if (nearBottom) {
+                listState.animateScrollToItem(chatFeed.size - 1)
             }
         }
     }
 
+    fun persist(remainingQueue: List<Int> = emptyList()) {
+        saveWarRoomState(
+            context = context,
+            messages = chatFeed.toList(),
+            pendingQueue = remainingQueue
+        )
+    }
+
+    fun runReplyQueue(queue: List<Int>, isTaggedCall: Boolean) {
+        if (queue.isEmpty()) return
+        activeJob?.cancel()
+        isRunning = true
+        persist(remainingQueue = queue)
+
+        activeJob = scope.launch {
+            val remaining = queue.toMutableList()
+
+            while (remaining.isNotEmpty() && isActive) {
+                val i = remaining.first()
+                val profile = profiles[i]
+                relayMuseIndex = i
+                val progress = "${queue.size - remaining.size + 1}/${queue.size}"
+                statusText = "($progress) ${profile.name} (${profile.role}) sedang merespons..."
+                delay(350)
+
+                val recentHistory = chatFeed.takeLast(6)
+                    .joinToString("\n\n") { msg ->
+                        val attNote = if (msg.attachments.isNotEmpty()) {
+                            "\n[Lampiran: ${msg.attachments.joinToString { it.name }}]"
+                        } else ""
+                        "${msg.sender}: ${msg.text}$attNote"
+                    }
+
+                val anchor = "Tulis balasan atau hasil kerjamu langsung sebagai ${profile.name}:"
+                val prompt = buildString {
+                    appendLine("[Grup Diskusi War Room]")
+                    appendLine("Anggota: Commander (Pemimpin), Albedo (Eksekutor), Demiurge (Strategi), Sebastian (Kualitas).")
+                    appendLine("Peranmu (${profile.name}): ${profile.directive}")
+                    if (isTaggedCall) {
+                        appendLine("Catatan: Commander memanggilmu secara khusus dengan @${profile.name}.")
+                    }
+                    appendLine()
+                    appendLine("Riwayat obrolan grup terbaru:")
+                    appendLine(recentHistory)
+                    appendLine("---")
+                    appendLine("ATURAN WAJIB:")
+                    appendLine("1. Dilarang hanya menjawab 'siap', 'saya sependapat', atau 'akan saya siapkan'.")
+                    appendLine("2. Jika ada tugas/permintaan hasil (teks, foto, atau file), LANGSUNG buat dan kirimkan hasilnya di pesan ini.")
+                    appendLine("3. Tanggapi langsung perintah Commander dan pesan rekan sebelumnya secara ringkas dan tajam.")
+                    append(anchor)
+                }
+
+                val reply = onSendToMuse(i, prompt, anchor)
+                if (!isActive) break
+
+                chatFeed.add(ChatItem(profile.name, profile.role, reply.text, reply.attachments))
+                remaining.removeAt(0)
+                persist(remainingQueue = remaining)
+
+                if (remaining.isNotEmpty()) {
+                    delay(400)
+                }
+            }
+
+            isRunning = false
+            statusText = if (isTaggedCall) {
+                "Selesai. Pakai @Nama lagi jika ingin memanggil khusus."
+            } else {
+                "Semua Muse sudah membalas (1x). Silakan baca atau pakai @Nama."
+            }
+            persist(remainingQueue = emptyList())
+        }
+    }
+
+    // Auto-resume HANYA untuk sisa antrean yang belum selesai saat aplikasi sempat tertutup
     LaunchedEffect(Unit) {
-        if (initialState.isTaskRunning && chatFeed.isNotEmpty()) {
-            val resumeTrigger = initialState.lastTriggerText.ifBlank { chatFeed.last().text }
-            statusText = "Melanjutkan tugas dari Ronde ${initialState.currentRound}..."
-            delay(2000)
-            startContinuousDiscussion(
-                startRound = initialState.currentRound,
-                triggerText = resumeTrigger
-            )
+        if (initialState.pendingQueue.isNotEmpty() && chatFeed.isNotEmpty()) {
+            delay(1500)
+            runReplyQueue(queue = initialState.pendingQueue, isTaggedCall = initialState.pendingQueue.size < 3)
         }
     }
 
@@ -548,10 +571,8 @@ fun WarRoomApp(
                                     onClick = {
                                         chatFeed.clear()
                                         File(context.filesDir, "attachments").deleteRecursively()
-                                        currentRound = 1
-                                        lastTrigger = ""
                                         statusText = "Riwayat dibersihkan. Siap menerima perintah"
-                                        persist(running = false, round = 1, trigger = "")
+                                        persist(remainingQueue = emptyList())
                                     },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                                     modifier = Modifier.height(30.dp)
@@ -627,7 +648,6 @@ fun WarRoomApp(
                                                 color = Color(0xFFF2F2F2)
                                             )
 
-                                            // Tampilkan foto & file lampiran yang dikirim Muse
                                             if (msg.attachments.isNotEmpty()) {
                                                 Spacer(Modifier.height(8.dp))
                                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -704,14 +724,41 @@ fun WarRoomApp(
                             }
                         }
 
+                        // Tombol pintas tag @Albedo, @Demiurge, @Sebastian
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            profiles.forEach { profile ->
+                                OutlinedButton(
+                                    onClick = {
+                                        val tag = "@${profile.name} "
+                                        if (!commandInput.contains(tag, ignoreCase = true)) {
+                                            commandInput = if (commandInput.isBlank()) tag else "$commandInput $tag"
+                                        }
+                                    },
+                                    enabled = !isRunning,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                    border = BorderStroke(1.dp, profile.accentColor.copy(alpha = 0.6f)),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Text(
+                                        "@${profile.name}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = profile.accentColor
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             OutlinedTextField(
                                 value = commandInput,
                                 onValueChange = { commandInput = it },
-                                placeholder = { Text("Kirim perintah ke War Room...") },
+                                placeholder = { Text("Perintah atau @Nama...") },
                                 enabled = !isRunning,
                                 modifier = Modifier.weight(1f)
                             )
@@ -721,8 +768,8 @@ fun WarRoomApp(
                                     onClick = {
                                         activeJob?.cancel()
                                         isRunning = false
-                                        statusText = "Diskusi dihentikan oleh Commander"
-                                        persist(running = false)
+                                        statusText = "Dihentikan oleh Commander"
+                                        persist(remainingQueue = emptyList())
                                     },
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = MaterialTheme.colorScheme.error
@@ -736,7 +783,8 @@ fun WarRoomApp(
                                     if (order.isNotEmpty()) {
                                         commandInput = ""
                                         chatFeed.add(ChatItem("Commander", "Pemimpin", order))
-                                        startContinuousDiscussion(startRound = 1, triggerText = order)
+                                        val (queue, isTagged) = resolveReplyQueue(order, profiles)
+                                        runReplyQueue(queue = queue, isTaggedCall = isTagged)
                                     }
                                 }) {
                                     Text("Kirim")
