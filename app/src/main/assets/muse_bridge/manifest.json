@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Muse Bridge",
-  "version": "1.0",
+  "version": "1.1",
   "browser_specific_settings": {
     "gecko": {
       "id": "muse-bridge@warroom.app"
@@ -10,12 +10,14 @@
   "permissions": [
     "nativeMessaging",
     "nativeMessagingFromContent",
-    "geckoViewAddons",
-    "*://*.muse.ai/*"
+    "geckoViewAddons"
   ],
   "content_scripts": [
     {
-      "matches": ["*://*.muse.ai/*"],
+      "matches": [
+        "*://*.muse.ai/*",
+        "*://*.make.fun/*"
+      ],
       "js": ["content.js"],
       "run_at": "document_idle"
     }
