@@ -48,13 +48,11 @@ function triggerSend(el) {
 function cleanReplyText(raw) {
   let text = raw || '';
 
-  // Potong teks UI bagian bawah mulai dari "Kirim pesan" atau "Send message"
   const footerMatch = text.search(/\n?\s*(Kirim pesan|Send a message|Send message)/i);
   if (footerMatch !== -1) {
     text = text.slice(0, footerMatch);
   }
 
-  // Buang label status/UI yang sering nyangkut
   text = text
     .replace(/^\s*Anda:\s*/gim, '')
     .replace(/\bsedang bekerja\b/gi, '')
@@ -75,26 +73,147 @@ function isPageBusy(fullText) {
   );
 }
 
-function waitForReply(beforeText, sentPrompt, anchor) {
+function snapshotMedia() {
+  const imgs = new Set(
+    [...document.querySelectorAll('img')]
+      .map(el => el.currentSrc || el.src)
+      .filter(Boolean)
+  );
+  const links = new Set(
+    [...document.querySelectorAll('a[href]')]
+      .map(el => el.href)
+      .filter(Boolean)
+  );
+  return { imgs, links };
+}
+
+async function fetchAsBase64(url, maxBytes = 4 * 1024 * 1024) {
+  try {
+    const resp = await fetch(url);
+    if (!resp.ok) return null;
+    const blob = await resp.blob();
+    if (blob.size > maxBytes) return null;
+    return await new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = typeof reader.result === 'string' ? reader.result : '';
+        const base64 = res.includes(',') ? res.split(',')[1] : '';
+        resolve({ base64, mime: blob.type || '' });
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+  } catch (_) {
+    return null;
+  }
+}
+
+function imageToBase64ViaCanvas(imgEl) {
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = imgEl.naturalWidth;
+    canvas.height = imgEl.naturalHeight;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(imgEl, 0, 0);
+    const dataUrl = canvas.toDataURL('image/png');
+    return { base64: dataUrl.split(',')[1], mime: 'image/png' };
+  } catch (_) {
+    return null;
+  }
+}
+
+async function collectNewAttachments(beforeSnap) {
+  const attachments = [];
+  const fileExtRegex = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|mp4|mp3|wav|png|jpe?g|webp|gif)(\?|$)/i;
+
+  // 1. Cari gambar baru (abaikan ikon/avatar kecil < 90px)
+  const newImgs = [...document.querySelectorAll('img')].filter(el => {
+    const src = el.currentSrc || el.src;
+    if (!src || beforeSnap.imgs.has(src)) return false;
+    const w = el.naturalWidth || el.getBoundingClientRect().width;
+    const h = el.naturalHeight || el.getBoundingClientRect().height;
+    return w >= 90 && h >= 90;
+  }).slice(0, 3);
+
+  for (let i = 0; i < newImgs.length; i++) {
+    const imgEl = newImgs[i];
+    const src = imgEl.currentSrc || imgEl.src;
+    let data = await fetchAsBase64(src);
+    if (!data || !data.base64) {
+      data = imageToBase64ViaCanvas(imgEl);
+    }
+    const ext = data?.mime?.includes('jpeg') ? 'jpg'
+      : data?.mime?.includes('webp') ? 'webp'
+      : 'png';
+    attachments.push({
+      type: 'image',
+      name: (imgEl.alt && imgEl.alt.trim().length > 1 ? imgEl.alt.trim().slice(0, 30) : `foto_${i + 1}`) + `.${ext}`,
+      url: src.startsWith('http') ? src : '',
+      dataBase64: data?.base64 || ''
+    });
+  }
+
+  // 2. Cari file atau tautan unduhan baru
+  const newLinks = [...document.querySelectorAll('a[href]')].filter(el => {
+    const href = el.href;
+    if (!href || beforeSnap.links.has(href)) return false;
+    const isDownload = el.hasAttribute('download')
+      || href.startsWith('blob:')
+      || fileExtRegex.test(href)
+      || /download|export|file|artifact/i.test(href);
+    return isDownload;
+  }).slice(0, 4);
+
+  for (let i = 0; i < newLinks.length; i++) {
+    const a = newLinks[i];
+    const href = a.href;
+    const rawName = (a.getAttribute('download') || a.innerText || '').trim();
+    const fallbackName = href.split('/').pop()?.split('?')[0] || `file_${i + 1}`;
+    const name = (rawName.length > 0 && rawName.length <= 60) ? rawName : fallbackName;
+
+    let dataBase64 = '';
+    if (href.startsWith('blob:')) {
+      const blobData = await fetchAsBase64(href);
+      dataBase64 = blobData?.base64 || '';
+    }
+
+    attachments.push({
+      type: 'file',
+      name,
+      url: href.startsWith('http') ? href : '',
+      dataBase64
+    });
+  }
+
+  return attachments;
+}
+
+function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
   let lastClean = '';
   let stableCount = 0;
   let elapsed = 0;
+  let finishing = false;
 
-  const timer = setInterval(() => {
+  const timer = setInterval(async () => {
+    if (finishing) return;
     elapsed += 1500;
     const currentText = (document.body.innerText || '').trim();
 
-    // Kalau Muse masih "sedang bekerja", terus tunggu jangan disalin dulu
     if (isPageBusy(currentText)) {
       stableCount = 0;
       if (elapsed >= 90000) {
+        finishing = true;
         clearInterval(timer);
-        port.postMessage({ type: 'reply', text: lastClean || '[Waktu tunggu habis]' });
+        const attachments = await collectNewAttachments(beforeSnap);
+        port.postMessage({
+          type: 'reply',
+          text: lastClean || '[Waktu tunggu habis]',
+          attachments
+        });
       }
       return;
     }
 
-    // Ambil teks persis SETELAH baris terakhir prompt kita
     let afterPrompt = '';
     const anchorIdx = anchor ? currentText.lastIndexOf(anchor) : -1;
     if (anchorIdx !== -1) {
@@ -104,8 +223,12 @@ function waitForReply(beforeText, sentPrompt, anchor) {
     }
 
     const cleaned = cleanReplyText(afterPrompt);
+    const hasNewImg = [...document.querySelectorAll('img')].some(el => {
+      const src = el.currentSrc || el.src;
+      return src && !beforeSnap.imgs.has(src) && (el.naturalWidth || 0) >= 90;
+    });
 
-    if (cleaned.length >= 2) {
+    if (cleaned.length >= 2 || hasNewImg) {
       if (cleaned === lastClean) {
         stableCount++;
       } else {
@@ -115,10 +238,13 @@ function waitForReply(beforeText, sentPrompt, anchor) {
     }
 
     if (stableCount >= 2 || elapsed >= 90000) {
+      finishing = true;
       clearInterval(timer);
+      const attachments = await collectNewAttachments(beforeSnap);
       port.postMessage({
         type: 'reply',
-        text: lastClean || '[Belum ada balasan terbaca]'
+        text: lastClean || (attachments.length > 0 ? '[Mengirim lampiran]' : '[Belum ada balasan terbaca]'),
+        attachments
       });
     }
   }, 1500);
@@ -130,16 +256,18 @@ port.onMessage.addListener((msg) => {
     if (!input) {
       port.postMessage({
         type: 'reply',
-        text: '[Kotak chat tidak ditemukan. Buka tab Muse ini dulu]'
+        text: '[Kotak chat tidak ditemukan. Buka tab Muse ini dulu]',
+        attachments: []
       });
       return;
     }
     const beforeText = (document.body.innerText || '').trim();
+    const beforeSnap = snapshotMedia();
     const anchor = msg.anchor || '';
     setInputText(input, msg.text);
     setTimeout(() => {
       triggerSend(input);
-      waitForReply(beforeText, msg.text, anchor);
+      waitForReply(beforeText, msg.text, anchor, beforeSnap);
     }, 350);
   }
 });
