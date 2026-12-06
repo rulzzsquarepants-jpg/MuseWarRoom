@@ -9,11 +9,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
 import android.view.View
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
@@ -78,6 +81,7 @@ private const val CONFIG_URL = "https://raw.githubusercontent.com/$GITHUB_REPO/m
 private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
 private const val STATE_FILE_NAME = "warroom_state.json"
 private const val CONFIG_CACHE_FILE = "warroom_config_cache.json"
+private const val MAX_UPLOAD_BYTES = 12 * 1024 * 1024 // 12 MB batas aman jembatan browser
 
 // Palet Neural Obsidian
 private val VoidBg = Color(0xFF07090F)
@@ -90,7 +94,8 @@ data class AttachmentItem(
     val type: String,
     val name: String,
     val url: String = "",
-    val localPath: String = ""
+    val localPath: String = "",
+    val mimeType: String = ""
 )
 
 data class MuseReply(
@@ -369,6 +374,47 @@ private fun installDownloadedApk(context: Context, apkFile: File): String {
     return "Membuka pemasang pembaruan..."
 }
 
+private fun importPickedUri(context: Context, uri: Uri): Pair<AttachmentItem?, String> {
+    return try {
+        val resolver = context.contentResolver
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        var displayName = "lampiran"
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) displayName = cursor.getString(idx) ?: displayName
+            }
+        }
+
+        val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: return null to "Gagal membaca file"
+
+        if (bytes.size > MAX_UPLOAD_BYTES) {
+            return null to "File terlalu besar (maksimal 12 MB)"
+        }
+
+        val dir = File(context.filesDir, "attachments").apply { mkdirs() }
+        val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val outFile = File(dir, "${System.currentTimeMillis()}_$safeName")
+        outFile.writeBytes(bytes)
+
+        val type = when {
+            mime.startsWith("image/") -> "image"
+            mime.startsWith("video/") -> "video"
+            else -> "file"
+        }
+
+        AttachmentItem(
+            type = type,
+            name = displayName,
+            localPath = outFile.absolutePath,
+            mimeType = mime
+        ) to "Lampiran siap: $displayName"
+    } catch (e: Exception) {
+        null to "Gagal memuat file: ${e.message}"
+    }
+}
+
 private fun saveWarRoomState(
     context: Context,
     messages: List<ChatItem>,
@@ -384,6 +430,7 @@ private fun saveWarRoomState(
                     put("name", att.name)
                     put("url", att.url)
                     put("localPath", att.localPath)
+                    put("mimeType", att.mimeType)
                 })
             }
             arr.put(JSONObject().apply {
@@ -423,7 +470,8 @@ private fun loadWarRoomState(context: Context): SavedWarRoomState {
                         type = a.optString("type", "file"),
                         name = a.optString("name", "lampiran"),
                         url = a.optString("url", ""),
-                        localPath = a.optString("localPath", "")
+                        localPath = a.optString("localPath", ""),
+                        mimeType = a.optString("mimeType", "")
                     )
                 )
             }
@@ -553,8 +601,8 @@ class MainActivity : ComponentActivity() {
                 WarRoomApp(
                     sessions = sessions,
                     avatarVersions = avatarVersions,
-                    onSendToMuse = { index, prompt, anchor, museName ->
-                        sendToMuse(index, prompt, anchor, museName)
+                    onSendToMuse = { index, prompt, anchor, museName, attachments ->
+                        sendToMuse(index, prompt, anchor, museName, attachments)
                     }
                 )
             }
@@ -646,7 +694,13 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private suspend fun sendToMuse(index: Int, prompt: String, anchor: String, museName: String): MuseReply {
+    private suspend fun sendToMuse(
+        index: Int,
+        prompt: String,
+        anchor: String,
+        museName: String,
+        attachments: List<AttachmentItem>
+    ): MuseReply {
         var waited = 0
         while (ports[index] == null && waited < 25_000) {
             delay(300)
@@ -659,11 +713,28 @@ class MainActivity : ComponentActivity() {
         val deferred = CompletableDeferred<MuseReply>()
         pendingReplies[index] = deferred
 
+        val attJsonArr = withContext(Dispatchers.IO) {
+            val arr = JSONArray()
+            attachments.forEach { att ->
+                val f = File(att.localPath)
+                if (f.exists() && f.length() <= MAX_UPLOAD_BYTES) {
+                    val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
+                    arr.put(JSONObject().apply {
+                        put("name", att.name)
+                        put("mimeType", att.mimeType.ifBlank { "application/octet-stream" })
+                        put("dataBase64", b64)
+                    })
+                }
+            }
+            arr
+        }
+
         val payload = JSONObject().apply {
             put("type", "send")
             put("text", prompt)
             put("anchor", anchor)
             put("museName", museName)
+            put("attachments", attJsonArr)
         }
 
         withContext(Dispatchers.Main) {
@@ -881,7 +952,6 @@ private fun NeuralEmptyCore(
         )
         Spacer(Modifier.height(10.dp))
 
-        // Tampilkan 3 foto profil Muse yang terhubung
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             profiles.forEachIndexed { idx, p ->
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -944,7 +1014,7 @@ private fun NeuralEmptyCore(
 fun WarRoomApp(
     sessions: List<GeckoSession>,
     avatarVersions: List<Long>,
-    onSendToMuse: suspend (Int, String, String, String) -> MuseReply
+    onSendToMuse: suspend (Int, String, String, String, List<AttachmentItem>) -> MuseReply
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -954,862 +1024,4 @@ fun WarRoomApp(
 
     val tabs = listOf("Room") + profiles.map { it.name }
     var selectedTab by remember { mutableIntStateOf(0) }
-    var relayMuseIndex by remember { mutableIntStateOf(0) }
-    var activeResponderIdx by remember { mutableIntStateOf(-1) }
-    var commandInput by remember { mutableStateOf("") }
-    var statusText by remember {
-        mutableStateOf(
-            if (initialState.pendingQueue.isNotEmpty()) "Melanjutkan antrean tertunda..."
-            else "Neural Link Aktif • 3 Node Siap"
-        )
-    }
-    var isRunning by remember { mutableStateOf(initialState.pendingQueue.isNotEmpty()) }
-    var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
-    var isUpdatingApp by remember { mutableStateOf(false) }
-    var updateProgress by remember { mutableIntStateOf(0) }
-    var cachedApkFile by remember { mutableStateOf<File?>(null) }
-
-    val chatFeed = remember {
-        mutableStateListOf<ChatItem>().apply { addAll(initialState.messages) }
-    }
-    val listState = rememberLazyListState()
-    val scope = rememberCoroutineScope()
-    var activeJob by remember { mutableStateOf<Job?>(null) }
-    val clipboardManager = LocalClipboardManager.current
-
-    val targetIndex = if (selectedTab in 1..3) selectedTab - 1 else relayMuseIndex
-    val targetSession = sessions[targetIndex]
-
-    val ambientColor = when {
-        isRunning && activeResponderIdx in 0..2 -> profiles[activeResponderIdx].accentColor
-        selectedTab in 1..3 -> profiles[selectedTab - 1].accentColor
-        else -> Color(0xFF7C3AED)
-    }
-
-    LaunchedEffect(targetIndex) {
-        sessions.forEachIndexed { idx, s ->
-            s.setActive(idx == targetIndex)
-        }
-    }
-
-    LaunchedEffect(chatFeed.size, isRunning) {
-        if (chatFeed.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val nearBottom = chatFeed.size <= 2 || lastVisible >= chatFeed.size - 3
-            if (nearBottom) {
-                listState.animateScrollToItem(chatFeed.size - 1)
-            }
-        }
-    }
-
-    fun persist(remainingQueue: List<Int> = emptyList()) {
-        saveWarRoomState(
-            context = context,
-            messages = chatFeed.toList(),
-            pendingQueue = remainingQueue
-        )
-    }
-
-    fun triggerSync(manual: Boolean = false) {
-        scope.launch {
-            if (manual) statusText = "Menyinkronkan config & mengecek update..."
-            val newCfg = syncConfigFromGitHub(context)
-            if (newCfg != null) {
-                config = newCfg
-            }
-            val upd = checkLatestApkUpdate(context)
-            availableUpdate = upd
-            if (manual) {
-                statusText = when {
-                    upd != null -> "Update tersedia (${upd.versionName})! Ketuk Update."
-                    newCfg != null -> "Tersinkronisasi • Aplikasi versi terbaru"
-                    else -> "Gagal terhubung ke GitHub"
-                }
-            }
-        }
-    }
-
-    fun runReplyQueue(queue: List<Int>, isTaggedCall: Boolean) {
-        if (queue.isEmpty()) return
-        activeJob?.cancel()
-        isRunning = true
-        persist(remainingQueue = queue)
-
-        activeJob = scope.launch {
-            val remaining = queue.toMutableList()
-
-            while (remaining.isNotEmpty() && isActive) {
-                val i = remaining.first()
-                val currentCfg = config
-                val profile = currentCfg.profiles[i]
-                relayMuseIndex = i
-                activeResponderIdx = i
-                val progress = "${queue.size - remaining.size + 1}/${queue.size}"
-                statusText = "Node $progress • ${profile.name} sedang memproses..."
-                delay(350)
-
-                val recentHistory = chatFeed.takeLast(6)
-                    .joinToString("\n\n") { msg ->
-                        val attNote = if (msg.attachments.isNotEmpty()) {
-                            "\n[Lampiran: ${msg.attachments.joinToString { it.name }}]"
-                        } else ""
-                        "${msg.sender}: ${msg.text}$attNote"
-                    }
-
-                val teamNames = currentCfg.profiles.joinToString(", ") { it.name }
-                val roleSuffix = if (profile.role.isNotBlank()) " (${profile.role})" else ""
-                val anchor = "Balas langsung sebagai ${profile.name}:"
-                val prompt = buildString {
-                    appendLine("[War Room — Grup AI]")
-                    appendLine("Kamu adalah ${profile.name}$roleSuffix. Rekanmu: $teamNames. Pengguna dipanggil '${currentCfg.userName}'.")
-                    appendLine("Instruksi: ${profile.directive}")
-                    if (isTaggedCall) {
-                        appendLine("Catatan: ${currentCfg.userName} memanggilmu secara khusus lewat @${profile.name}.")
-                    }
-                    appendLine()
-                    appendLine("Konteks obrolan terbaru:")
-                    appendLine(recentHistory)
-                    appendLine("---")
-                    appendLine("ATURAN:")
-                    currentCfg.rules.forEachIndexed { idx, rule ->
-                        appendLine("${idx + 1}. $rule")
-                    }
-                    append(anchor)
-                }
-
-                val reply = onSendToMuse(i, prompt, anchor, profile.name)
-                if (!isActive) break
-
-                chatFeed.add(ChatItem(profile.name, profile.role, reply.text, reply.attachments))
-                remaining.removeAt(0)
-                persist(remainingQueue = remaining)
-
-                if (remaining.isNotEmpty()) {
-                    delay(400)
-                }
-            }
-
-            isRunning = false
-            activeResponderIdx = -1
-            statusText = if (isTaggedCall) {
-                "Selesai • Gunakan @Nama untuk panggil khusus"
-            } else {
-                "Semua AI sudah merespons (1x)"
-            }
-            persist(remainingQueue = emptyList())
-        }
-    }
-
-    fun sendOrder(rawText: String) {
-        val order = rawText.trim()
-        if (order.isEmpty() || isRunning) return
-        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        commandInput = ""
-        chatFeed.add(ChatItem(config.userName, "", order))
-        val (queue, isTagged) = resolveReplyQueue(order, profiles)
-        runReplyQueue(queue = queue, isTaggedCall = isTagged)
-    }
-
-    LaunchedEffect(Unit) {
-        triggerSync(manual = false)
-        if (initialState.pendingQueue.isNotEmpty() && chatFeed.isNotEmpty()) {
-            delay(1500)
-            runReplyQueue(queue = initialState.pendingQueue, isTaggedCall = initialState.pendingQueue.size < 3)
-        }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(VoidBg)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-    ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Bilah Navigasi Kapsul Kaca (Floating Neural Bar)
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = GlassSurface.copy(alpha = 0.92f),
-                border = BorderStroke(1.dp, GlassBorder),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    tabs.forEachIndexed { index, title ->
-                        val isSelected = selectedTab == index
-                        val tabAccent = if (index == 0) UserAccent else profiles[index - 1].accentColor
-                        val isThisThinking = isRunning && activeResponderIdx == index - 1
-
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (isSelected) tabAccent.copy(alpha = 0.18f)
-                                    else Color.Transparent
-                                )
-                                .border(
-                                    width = 1.dp,
-                                    color = if (isSelected) tabAccent.copy(alpha = 0.65f) else Color.Transparent,
-                                    shape = RoundedCornerShape(14.dp)
-                                )
-                                .clickable {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    selectedTab = index
-                                }
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center,
-                                modifier = Modifier.padding(horizontal = 4.dp)
-                            ) {
-                                if (index > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(if (isThisThinking) 7.dp else 5.dp)
-                                            .clip(CircleShape)
-                                            .background(
-                                                if (isThisThinking) tabAccent
-                                                else tabAccent.copy(alpha = if (isSelected) 0.9f else 0.45f)
-                                            )
-                                    )
-                                    Spacer(Modifier.width(5.dp))
-                                }
-                                Text(
-                                    text = title,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 12.sp
-                                    ),
-                                    color = if (isSelected) Color.White else Color(0xFF94A3B8)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Area Konten Utama (WebView / Neural War Room)
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                AndroidView(
-                    factory = { ctx ->
-                        GeckoView(ctx).apply {
-                            isFocusable = true
-                            isFocusableInTouchMode = true
-                            setSession(targetSession)
-                        }
-                    },
-                    update = { view ->
-                        if (view.session != targetSession) {
-                            if (view.session != null) view.releaseSession()
-                            view.setSession(targetSession)
-                        }
-                        val showWeb = selectedTab != 0
-                        view.visibility = if (showWeb) View.VISIBLE else View.INVISIBLE
-                        view.isFocusable = showWeb
-                        view.isFocusableInTouchMode = showWeb
-                        if (showWeb) view.requestFocus()
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                if (selectedTab == 0) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        NeuralAmbientBackground(activeColor = ambientColor, isThinking = isRunning)
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 12.dp)
-                        ) {
-                            // Status Bar Futuristik + Tombol Sync & Reset
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    if (isRunning) {
-                                        NeuralWaveIndicator(color = ambientColor)
-                                        Spacer(Modifier.width(8.dp))
-                                    } else {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(7.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0xFF34D399))
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                    }
-                                    Text(
-                                        text = statusText,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp
-                                        ),
-                                        color = Color(0xFFCBD5E1)
-                                    )
-                                }
-
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = GlassSurface.copy(alpha = 0.85f),
-                                        border = BorderStroke(1.dp, GlassBorder),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .clickable(enabled = !isUpdatingApp) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                triggerSync(manual = true)
-                                            }
-                                    ) {
-                                        Text(
-                                            text = "↻ Sync",
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                            color = UserAccent,
-                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                        )
-                                    }
-
-                                    if (!isRunning && chatFeed.isNotEmpty()) {
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = Color(0xFF2A141A),
-                                            border = BorderStroke(1.dp, Color(0xFFF87171).copy(alpha = 0.4f)),
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    chatFeed.clear()
-                                                    File(context.filesDir, "attachments").deleteRecursively()
-                                                    statusText = "Neural Link Aktif • Ruang dibersihkan"
-                                                    persist(remainingQueue = emptyList())
-                                                }
-                                        ) {
-                                            Text(
-                                                text = "Reset",
-                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                                color = Color(0xFFFCA5A5),
-                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Banner Update APK langsung di dalam aplikasi
-                            val upd = availableUpdate
-                            AnimatedVisibility(
-                                visible = upd != null,
-                                enter = fadeIn(),
-                                exit = fadeOut()
-                            ) {
-                                if (upd != null) {
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = Color(0xFF0E2921),
-                                        border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.6f)),
-                                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(
-                                                text = if (isUpdatingApp) "Mengunduh pembaruan... $updateProgress%"
-                                                else "✦ Tersedia ${upd.versionName}",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = Color(0xFF6EE7B7),
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Spacer(Modifier.width(8.dp))
-                                            Button(
-                                                onClick = {
-                                                    val readyFile = cachedApkFile
-                                                    if (readyFile != null && readyFile.exists()) {
-                                                        statusText = installDownloadedApk(context, readyFile)
-                                                        return@Button
-                                                    }
-                                                    isUpdatingApp = true
-                                                    updateProgress = 0
-                                                    scope.launch {
-                                                        val file = downloadApkFile(context, upd.downloadUrl) { pct ->
-                                                            updateProgress = pct
-                                                        }
-                                                        isUpdatingApp = false
-                                                        if (file != null) {
-                                                            cachedApkFile = file
-                                                            statusText = installDownloadedApk(context, file)
-                                                        } else {
-                                                            statusText = "Gagal mengunduh APK update"
-                                                        }
-                                                    }
-                                                },
-                                                enabled = !isUpdatingApp,
-                                                colors = ButtonDefaults.buttonColors(
-                                                    containerColor = Color(0xFF10B981),
-                                                    contentColor = Color(0xFF052E16)
-                                                ),
-                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                                modifier = Modifier.height(30.dp)
-                                            ) {
-                                                Text(
-                                                    if (cachedApkFile != null) "Pasang" else "Update",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Area Daftar Chat atau Neural Core saat kosong
-                            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                if (chatFeed.isEmpty() && !isRunning) {
-                                    NeuralEmptyCore(
-                                        profiles = profiles,
-                                        avatarVersions = avatarVersions,
-                                        onQuickPrompt = { prompt -> sendOrder(prompt) }
-                                    )
-                                } else {
-                                    LazyColumn(
-                                        state = listState,
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentPadding = PaddingValues(top = 4.dp, bottom = 10.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        items(chatFeed) { msg ->
-                                            val isUser = msg.sender == config.userName || msg.sender == "Tuan" || msg.sender == "Commander"
-                                            val profileIndex = profiles.indexOfFirst { it.name.equals(msg.sender, ignoreCase = true) }
-                                            val profile = profiles.getOrNull(profileIndex)
-                                            val accentColor = if (isUser) UserAccent else (profile?.accentColor ?: Color(0xFFA78BFA))
-                                            val bubbleColor = if (isUser) UserBubble else (profile?.bubbleColor ?: GlassSurface)
-                                            val showRole = msg.role.isNotBlank() && !msg.role.equals("AI", ignoreCase = true)
-
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
-                                                verticalAlignment = Alignment.Top
-                                            ) {
-                                                if (isUser) {
-                                                    // Kartu Pesan Tuan (User) - Kanan dengan Gradien Safir
-                                                    Surface(
-                                                        modifier = Modifier.fillMaxWidth(0.84f),
-                                                        shape = RoundedCornerShape(
-                                                            topStart = 18.dp,
-                                                            topEnd = 18.dp,
-                                                            bottomStart = 18.dp,
-                                                            bottomEnd = 4.dp
-                                                        ),
-                                                        color = Color.Transparent,
-                                                        border = BorderStroke(1.dp, UserAccent.copy(alpha = 0.45f))
-                                                    ) {
-                                                        Box(
-                                                            modifier = Modifier.background(
-                                                                Brush.linearGradient(
-                                                                    colors = listOf(Color(0xFF0F294A), Color(0xFF153459))
-                                                                )
-                                                            )
-                                                        ) {
-                                                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
-                                                                Text(
-                                                                    text = msg.sender,
-                                                                    style = MaterialTheme.typography.labelSmall.copy(
-                                                                        fontWeight = FontWeight.Bold,
-                                                                        letterSpacing = 0.6.sp
-                                                                    ),
-                                                                    color = UserAccent
-                                                                )
-                                                                Spacer(Modifier.height(4.dp))
-                                                                Text(
-                                                                    text = msg.text,
-                                                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp),
-                                                                    color = Color(0xFFF8FAFC)
-                                                                )
-                                                            }
-                                                        }
-                                                    }
-                                                } else {
-                                                    // Foto Profil Asli dari Muse di samping kiri gelembung chat
-                                                    MuseAvatar(
-                                                        museIndex = profileIndex,
-                                                        name = msg.sender,
-                                                        accentColor = accentColor,
-                                                        avatarVersion = avatarVersions.getOrElse(profileIndex) { 0L },
-                                                        size = 36.dp
-                                                    )
-                                                    Spacer(Modifier.width(8.dp))
-
-                                                    // Kartu Pesan AI - Cyber-Glass + Garis Energi Vertikal
-                                                    Surface(
-                                                        modifier = Modifier.weight(1f),
-                                                        shape = RoundedCornerShape(
-                                                            topStart = 6.dp,
-                                                            topEnd = 18.dp,
-                                                            bottomStart = 18.dp,
-                                                            bottomEnd = 18.dp
-                                                        ),
-                                                        color = bubbleColor.copy(alpha = 0.90f),
-                                                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
-                                                    ) {
-                                                        Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
-                                                            Box(
-                                                                modifier = Modifier
-                                                                    .width(3.5.dp)
-                                                                    .fillMaxHeight()
-                                                                    .background(
-                                                                        Brush.verticalGradient(
-                                                                            colors = listOf(accentColor, accentColor.copy(alpha = 0.25f))
-                                                                        )
-                                                                    )
-                                                            )
-
-                                                            Column(modifier = Modifier.weight(1f).padding(12.dp)) {
-                                                                Row(
-                                                                    modifier = Modifier.fillMaxWidth(),
-                                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                                    verticalAlignment = Alignment.CenterVertically
-                                                                ) {
-                                                                    Text(
-                                                                        text = if (showRole) "${msg.sender} • ${msg.role}" else msg.sender,
-                                                                        style = MaterialTheme.typography.labelMedium.copy(
-                                                                            fontWeight = FontWeight.Bold,
-                                                                            letterSpacing = 0.4.sp
-                                                                        ),
-                                                                        color = accentColor
-                                                                    )
-
-                                                                    Surface(
-                                                                        shape = RoundedCornerShape(8.dp),
-                                                                        color = accentColor.copy(alpha = 0.12f),
-                                                                        modifier = Modifier
-                                                                            .clip(RoundedCornerShape(8.dp))
-                                                                            .clickable {
-                                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                clipboardManager.setText(AnnotatedString(msg.text))
-                                                                                statusText = "Pesan ${msg.sender} disalin"
-                                                                            }
-                                                                    ) {
-                                                                        Text(
-                                                                            text = "Salin",
-                                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                                            color = accentColor,
-                                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                                                        )
-                                                                    }
-                                                                }
-
-                                                                Spacer(Modifier.height(6.dp))
-                                                                Text(
-                                                                    text = msg.text,
-                                                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                                                                    color = Color(0xFFF1F5F9)
-                                                                )
-
-                                                                if (msg.attachments.isNotEmpty()) {
-                                                                    Spacer(Modifier.height(10.dp))
-                                                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                                        msg.attachments.forEach { att ->
-                                                                            if (att.type == "image" && att.localPath.isNotEmpty()) {
-                                                                                val bitmap = remember(att.localPath) {
-                                                                                    BitmapFactory.decodeFile(att.localPath)?.asImageBitmap()
-                                                                                }
-                                                                                if (bitmap != null) {
-                                                                                    Image(
-                                                                                        bitmap = bitmap,
-                                                                                        contentDescription = att.name,
-                                                                                        contentScale = ContentScale.Fit,
-                                                                                        modifier = Modifier
-                                                                                            .fillMaxWidth()
-                                                                                            .heightIn(max = 260.dp)
-                                                                                            .clip(RoundedCornerShape(12.dp))
-                                                                                            .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-                                                                                    )
-                                                                                }
-                                                                            }
-
-                                                                            Surface(
-                                                                                shape = RoundedCornerShape(10.dp),
-                                                                                color = Color.Black.copy(alpha = 0.35f),
-                                                                                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.3f)),
-                                                                                modifier = Modifier.fillMaxWidth()
-                                                                            ) {
-                                                                                Row(
-                                                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                                                                    verticalAlignment = Alignment.CenterVertically,
-                                                                                    horizontalArrangement = Arrangement.SpaceBetween
-                                                                                ) {
-                                                                                    Text(
-                                                                                        text = if (att.type == "image") "🖼 ${att.name}" else "📎 ${att.name}",
-                                                                                        style = MaterialTheme.typography.labelSmall,
-                                                                                        color = Color(0xFFE2E8F0),
-                                                                                        maxLines = 1,
-                                                                                        overflow = TextOverflow.Ellipsis,
-                                                                                        modifier = Modifier.weight(1f)
-                                                                                    )
-                                                                                    Spacer(Modifier.width(8.dp))
-                                                                                    if (att.localPath.isNotEmpty()) {
-                                                                                        Text(
-                                                                                            text = "Simpan",
-                                                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                                                            color = accentColor,
-                                                                                            modifier = Modifier
-                                                                                                .clip(RoundedCornerShape(6.dp))
-                                                                                                .clickable {
-                                                                                                    statusText = exportLocalFileToDownloads(context, att.localPath, att.name)
-                                                                                                }
-                                                                                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                                                                        )
-                                                                                    } else if (att.url.isNotEmpty()) {
-                                                                                        Text(
-                                                                                            text = "Buka",
-                                                                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                                                                            color = accentColor,
-                                                                                            modifier = Modifier
-                                                                                                .clip(RoundedCornerShape(6.dp))
-                                                                                                .clickable {
-                                                                                                    try {
-                                                                                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(att.url))
-                                                                                                        context.startActivity(intent)
-                                                                                                    } catch (_: Exception) {
-                                                                                                        statusText = "Tidak bisa membuka tautan"
-                                                                                                    }
-                                                                                                }
-                                                                                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                                                                                        )
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        // Kartu Animasi AI Sedang Berpikir (dengan Foto Profil)
-                                        if (isRunning && activeResponderIdx in 0..2) {
-                                            item {
-                                                val activeProfile = profiles[activeResponderIdx]
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    MuseAvatar(
-                                                        museIndex = activeResponderIdx,
-                                                        name = activeProfile.name,
-                                                        accentColor = activeProfile.accentColor,
-                                                        avatarVersion = avatarVersions.getOrElse(activeResponderIdx) { 0L },
-                                                        size = 36.dp
-                                                    )
-                                                    Spacer(Modifier.width(8.dp))
-                                                    Surface(
-                                                        shape = RoundedCornerShape(14.dp),
-                                                        color = activeProfile.bubbleColor.copy(alpha = 0.75f),
-                                                        border = BorderStroke(1.dp, activeProfile.accentColor.copy(alpha = 0.45f))
-                                                    ) {
-                                                        Row(
-                                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                                            verticalAlignment = Alignment.CenterVertically
-                                                        ) {
-                                                            NeuralWaveIndicator(color = activeProfile.accentColor)
-                                                            Spacer(Modifier.width(10.dp))
-                                                            Text(
-                                                                text = "${activeProfile.name} sedang menyusun respons...",
-                                                                style = MaterialTheme.typography.labelMedium,
-                                                                color = activeProfile.accentColor
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Chip Interaktif @Mention
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 6.dp, bottom = 6.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                profiles.forEach { profile ->
-                                    val tagToken = "@${profile.name}"
-                                    val isTaggedNow = commandInput.contains(tagToken, ignoreCase = true)
-
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = if (isTaggedNow) profile.accentColor.copy(alpha = 0.22f)
-                                        else GlassSurface.copy(alpha = 0.85f),
-                                        border = BorderStroke(
-                                            width = 1.dp,
-                                            color = if (isTaggedNow) profile.accentColor else profile.accentColor.copy(alpha = 0.38f)
-                                        ),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable(enabled = !isRunning) {
-                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                commandInput = if (isTaggedNow) {
-                                                    commandInput.replace(Regex("(?i)$tagToken\\s*"), "").trimStart()
-                                                } else {
-                                                    if (commandInput.isBlank()) "$tagToken " else "$commandInput $tagToken "
-                                                }
-                                            }
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(6.dp)
-                                                    .clip(CircleShape)
-                                                    .background(profile.accentColor)
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = tagToken,
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontWeight = if (isTaggedNow) FontWeight.Bold else FontWeight.Medium
-                                                ),
-                                                color = if (isTaggedNow) Color.White else profile.accentColor
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Floating Command Dock
-                            Surface(
-                                shape = RoundedCornerShape(24.dp),
-                                color = GlassSurface.copy(alpha = 0.95f),
-                                border = BorderStroke(
-                                    width = 1.dp,
-                                    color = if (isRunning) Color(0xFFF87171).copy(alpha = 0.55f)
-                                    else if (commandInput.isNotBlank()) UserAccent.copy(alpha = 0.65f)
-                                    else GlassBorder
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 8.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 16.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier.weight(1f),
-                                        contentAlignment = Alignment.CenterStart
-                                    ) {
-                                        if (commandInput.isEmpty()) {
-                                            Text(
-                                                text = if (isRunning) "AI sedang memproses..." else "Ketik perintah atau @Nama...",
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = Color(0xFF64748B)
-                                            )
-                                        }
-                                        BasicTextField(
-                                            value = commandInput,
-                                            onValueChange = { if (!isRunning) commandInput = it },
-                                            enabled = !isRunning,
-                                            textStyle = TextStyle(
-                                                color = Color(0xFFF8FAFC),
-                                                fontSize = 15.sp,
-                                                lineHeight = 20.sp
-                                            ),
-                                            cursorBrush = SolidColor(UserAccent),
-                                            maxLines = 4,
-                                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
-                                        )
-                                    }
-
-                                    Spacer(Modifier.width(8.dp))
-
-                                    if (isRunning) {
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0xFFEF4444))
-                                                .clickable {
-                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    activeJob?.cancel()
-                                                    isRunning = false
-                                                    activeResponderIdx = -1
-                                                    statusText = "Dihentikan oleh ${config.userName}"
-                                                    persist(remainingQueue = emptyList())
-                                                }
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(13.dp)
-                                                    .clip(RoundedCornerShape(3.dp))
-                                                    .background(Color.White)
-                                            )
-                                        }
-                                    } else {
-                                        val canSend = commandInput.isNotBlank()
-                                        Box(
-                                            contentAlignment = Alignment.Center,
-                                            modifier = Modifier
-                                                .size(40.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (canSend) Brush.linearGradient(
-                                                        listOf(Color(0xFF38BDF8), Color(0xFF818CF8))
-                                                    )
-                                                    else SolidColor(Color(0xFF1E293B))
-                                                )
-                                                .clickable(enabled = canSend) {
-                                                    sendOrder(commandInput)
-                                                }
-                                        ) {
-                                            Canvas(modifier = Modifier.size(18.dp)) {
-                                                val arrowColor = if (canSend) Color(0xFF07090F) else Color(0xFF475569)
-                                                val p = Path().apply {
-                                                    moveTo(size.width * 0.5f, size.height * 0.15f)
-                                                    lineTo(size.width * 0.5f, size.height * 0.85f)
-                                                    moveTo(size.width * 0.2f, size.height * 0.45f)
-                                                    lineTo(size.width * 0.5f, size.height * 0.15f)
-                                                    lineTo(size.width * 0.8f, size.height * 0.45f)
-                                                }
-                                                drawPath(
-                                                    path = p,
-                                                    color = arrowColor,
-                                                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+    var relayMuseIndex by remember { mutableIntState
