@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.view.View
 import androidx.activity.ComponentActivity
@@ -34,6 +35,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -43,6 +45,15 @@ import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
 import org.mozilla.geckoview.WebExtension
 import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+private const val GITHUB_REPO = "rulzzsquarepants-jpg/MuseWarRoom"
+private const val CONFIG_URL = "https://raw.githubusercontent.com/$GITHUB_REPO/main/warroom_config.json"
+private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
+private const val STATE_FILE_NAME = "warroom_state.json"
+private const val CONFIG_CACHE_FILE = "warroom_config_cache.json"
 
 data class AttachmentItem(
     val type: String,
@@ -71,12 +82,259 @@ data class MuseProfile(
     val bubbleColor: Color
 )
 
+data class WarRoomConfig(
+    val userName: String,
+    val rules: List<String>,
+    val profiles: List<MuseProfile>
+)
+
+data class AppUpdateInfo(
+    val versionCode: Int,
+    val versionName: String,
+    val downloadUrl: String
+)
+
 data class SavedWarRoomState(
     val messages: List<ChatItem> = emptyList(),
     val pendingQueue: List<Int> = emptyList()
 )
 
-private const val STATE_FILE_NAME = "warroom_state.json"
+private val defaultColors = listOf(
+    Color(0xFFE08AFF) to Color(0xFF281D2E),
+    Color(0xFFFFB74D) to Color(0xFF2C2318),
+    Color(0xFF69F0AE) to Color(0xFF182922)
+)
+
+private fun defaultWarRoomConfig(): WarRoomConfig = WarRoomConfig(
+    userName = "Tuan",
+    rules = listOf(
+        "Jawab natural, lugas, cerdas, dan langsung ke inti — hindari bahasa birokratis atau laporan yang tidak diminta.",
+        "Sesuaikan panjang jawaban: jika pesan Tuan hanya sapaan, obrolan santai, atau instruksi ringan, balas singkat 1-2 kalimat saja.",
+        "HANYA bahas topik dari pesan terbaru Tuan. Dilarang mengungkit proyek, arsip, atau topik lama yang sudah selesai/ditutup.",
+        "Jangan mengulang atau membeo jawaban rekan sebelumnya. Berikan sudut pandang unik sesuai peranmu.",
+        "Jika Tuan memberi tugas nyata atau minta hasil (teks, draf, foto, file), langsung kerjakan dan tampilkan hasilnya di sini."
+    ),
+    profiles = listOf(
+        MuseProfile(
+            name = "Albedo",
+            role = "Eksekutor",
+            directive = "Fokus pada eksekusi teknis, pembuatan draf/konten/kode, dan langkah konkret. Langsung kerjakan tanpa basa-basi.",
+            accentColor = defaultColors[0].first,
+            bubbleColor = defaultColors[0].second
+        ),
+        MuseProfile(
+            name = "Demiurge",
+            role = "Strategi",
+            directive = "Fokus pada strategi, efektivitas, celah risiko, dan opsi solusi paling tajam. Berani memberi sudut pandang berbeda saat berdiskusi.",
+            accentColor = defaultColors[1].first,
+            bubbleColor = defaultColors[1].second
+        ),
+        MuseProfile(
+            name = "Sebastian",
+            role = "Kualitas",
+            directive = "Fokus pada kejelasan, kualitas akhir, dan sudut pandang pengguna. Temukan detail yang terlewat dan rapikan hasil kerja tim.",
+            accentColor = defaultColors[2].first,
+            bubbleColor = defaultColors[2].second
+        )
+    )
+)
+
+private fun parseWarRoomConfig(jsonStr: String): WarRoomConfig? {
+    return try {
+        val root = JSONObject(jsonStr)
+        val fallback = defaultWarRoomConfig()
+        val userName = root.optString("userName", fallback.userName).ifBlank { fallback.userName }
+
+        val rulesArr = root.optJSONArray("rules")
+        val rules = if (rulesArr != null && rulesArr.length() > 0) {
+            (0 until rulesArr.length()).mapNotNull { rulesArr.optString(it).takeIf { s -> s.isNotBlank() } }
+        } else fallback.rules
+
+        val profArr = root.optJSONArray("profiles")
+        val profiles = if (profArr != null && profArr.length() >= 3) {
+            (0 until 3).map { idx ->
+                val obj = profArr.optJSONObject(idx)
+                val def = fallback.profiles[idx]
+                val (accent, bubble) = defaultColors[idx]
+                MuseProfile(
+                    name = obj?.optString("name", def.name)?.ifBlank { def.name } ?: def.name,
+                    role = obj?.optString("role", def.role)?.ifBlank { def.role } ?: def.role,
+                    directive = obj?.optString("directive", def.directive)?.ifBlank { def.directive } ?: def.directive,
+                    accentColor = accent,
+                    bubbleColor = bubble
+                )
+            }
+        } else fallback.profiles
+
+        WarRoomConfig(userName = userName, rules = rules, profiles = profiles)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun loadCachedConfig(context: Context): WarRoomConfig {
+    return try {
+        val file = File(context.filesDir, CONFIG_CACHE_FILE)
+        if (file.exists()) parseWarRoomConfig(file.readText()) ?: defaultWarRoomConfig()
+        else defaultWarRoomConfig()
+    } catch (_: Exception) {
+        defaultWarRoomConfig()
+    }
+}
+
+private fun openUrlConnection(urlStr: String): HttpURLConnection {
+    var currentUrl = urlStr
+    repeat(5) {
+        val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 15_000
+            readTimeout = 30_000
+            setRequestProperty("User-Agent", "MuseWarRoom-Android")
+        }
+        val code = conn.responseCode
+        if (code in 301..303 || code == 307 || code == 308) {
+            val loc = conn.getHeaderField("Location")
+            conn.disconnect()
+            if (loc.isNullOrBlank()) return conn
+            currentUrl = loc
+        } else {
+            return conn
+        }
+    }
+    return URL(currentUrl).openConnection() as HttpURLConnection
+}
+
+private suspend fun syncConfigFromGitHub(context: Context): WarRoomConfig? = withContext(Dispatchers.IO) {
+    try {
+        val conn = openUrlConnection("$CONFIG_URL?t=${System.currentTimeMillis()}")
+        if (conn.responseCode != 200) {
+            conn.disconnect()
+            return@withContext null
+        }
+        val body = conn.inputStream.bufferedReader().use { it.readText() }
+        conn.disconnect()
+        val parsed = parseWarRoomConfig(body)
+        if (parsed != null) {
+            File(context.filesDir, CONFIG_CACHE_FILE).writeText(body)
+        }
+        parsed
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun getCurrentVersionCode(context: Context): Int {
+    return try {
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode.toInt()
+        else @Suppress("DEPRECATION") info.versionCode
+    } catch (_: Exception) {
+        1
+    }
+}
+
+private suspend fun checkLatestApkUpdate(context: Context): AppUpdateInfo? = withContext(Dispatchers.IO) {
+    try {
+        val conn = openUrlConnection(LATEST_RELEASE_API)
+        if (conn.responseCode != 200) {
+            conn.disconnect()
+            return@withContext null
+        }
+        val body = conn.inputStream.bufferedReader().use { it.readText() }
+        conn.disconnect()
+
+        val root = JSONObject(body)
+        val tagName = root.optString("tag_name", "")
+        val remoteCode = tagName.removePrefix("v").toIntOrNull() ?: return@withContext null
+        val localCode = getCurrentVersionCode(context)
+        if (remoteCode <= localCode) return@withContext null
+
+        val assets = root.optJSONArray("assets") ?: return@withContext null
+        var apkUrl = ""
+        for (i in 0 until assets.length()) {
+            val asset = assets.optJSONObject(i) ?: continue
+            val name = asset.optString("name", "")
+            if (name.endsWith(".apk", ignoreCase = true)) {
+                apkUrl = asset.optString("browser_download_url", "")
+                break
+            }
+        }
+        if (apkUrl.isBlank()) return@withContext null
+
+        val title = root.optString("name", tagName).ifBlank { tagName }
+        AppUpdateInfo(versionCode = remoteCode, versionName = title, downloadUrl = apkUrl)
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private suspend fun downloadApkFile(
+    context: Context,
+    url: String,
+    onProgress: (Int) -> Unit
+): File? = withContext(Dispatchers.IO) {
+    try {
+        val conn = openUrlConnection(url)
+        if (conn.responseCode != 200) {
+            conn.disconnect()
+            return@withContext null
+        }
+        val totalBytes = conn.contentLengthLong
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val outFile = File(dir, "MuseWarRoom-update.apk")
+
+        conn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+                val buffer = ByteArray(16 * 1024)
+                var downloaded = 0L
+                var lastPct = -1
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    output.write(buffer, 0, read)
+                    downloaded += read
+                    if (totalBytes > 0) {
+                        val pct = ((downloaded * 100) / totalBytes).toInt().coerceIn(0, 100)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            withContext(Dispatchers.Main) { onProgress(pct) }
+                        }
+                    }
+                }
+            }
+        }
+        conn.disconnect()
+        outFile
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun installDownloadedApk(context: Context, apkFile: File): String {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !context.packageManager.canRequestPackageInstalls()) {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            Uri.parse("package:${context.packageName}")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        return "Aktifkan izin 'Instal aplikasi tidak dikenal', lalu ketuk Update lagi"
+    }
+
+    val uri = FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        apkFile
+    )
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(uri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    context.startActivity(intent)
+    return "Membuka pemasang pembaruan..."
+}
 
 private fun saveWarRoomState(
     context: Context,
@@ -189,10 +447,6 @@ private fun exportLocalFileToDownloads(context: Context, localPath: String, file
     }
 }
 
-/**
- * Jika Commander memakai @Nama (misal @Albedo / @Demiurge), hanya Muse yang di-tag yang membalas.
- * Jika tidak memakai @, semua 3 Muse mendapat jatah balas 1 kali (urut sesuai nama yang disebut jika ada).
- */
 private fun resolveReplyQueue(text: String, profiles: List<MuseProfile>): Pair<List<Int>, Boolean> {
     val lower = text.lowercase()
     val tagged = profiles.indices
@@ -360,34 +614,10 @@ fun WarRoomApp(
 ) {
     val context = LocalContext.current
     val initialState = remember { loadWarRoomState(context) }
+    var config by remember { mutableStateOf(loadCachedConfig(context)) }
+    val profiles = config.profiles
 
-    val profiles = remember {
-        listOf(
-            MuseProfile(
-                name = "Albedo",
-                role = "Eksekutor",
-                directive = "Fokus pada eksekusi nyata, draf konten, dan detail teknis. Jika diminta membuat sesuatu, langsung tulis hasilnya di sini. Koreksi ide yang terlalu mengawang.",
-                accentColor = Color(0xFFE08AFF),
-                bubbleColor = Color(0xFF281D2E)
-            ),
-            MuseProfile(
-                name = "Demiurge",
-                role = "Strategi",
-                directive = "Fokus pada strategi, nilai jual, dan celah risiko. Berani menyanggah atau mempertajam hasil rekan lain, lalu langsung berikan versi perbaikan atau kerangka strateginya.",
-                accentColor = Color(0xFFFFB74D),
-                bubbleColor = Color(0xFF2C2318)
-            ),
-            MuseProfile(
-                name = "Sebastian",
-                role = "Kualitas",
-                directive = "Fokus pada sudut pandang pembeli/pengguna dan kerapian akhir. Uji kelemahan hasil dari Albedo atau Demiurge, lalu langsung tulis revisi atau rangkuman finalnya.",
-                accentColor = Color(0xFF69F0AE),
-                bubbleColor = Color(0xFF182922)
-            )
-        )
-    }
-
-    val tabs = listOf("War Room", "Albedo", "Demiurge", "Sebastian")
+    val tabs = listOf("War Room") + profiles.map { it.name }
     var selectedTab by remember { mutableIntStateOf(0) }
     var relayMuseIndex by remember { mutableIntStateOf(0) }
     var commandInput by remember { mutableStateOf("") }
@@ -398,6 +628,11 @@ fun WarRoomApp(
         )
     }
     var isRunning by remember { mutableStateOf(initialState.pendingQueue.isNotEmpty()) }
+    var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
+    var isUpdatingApp by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableIntStateOf(0) }
+    var cachedApkFile by remember { mutableStateOf<File?>(null) }
+
     val chatFeed = remember {
         mutableStateListOf<ChatItem>().apply { addAll(initialState.messages) }
     }
@@ -415,7 +650,6 @@ fun WarRoomApp(
         }
     }
 
-    // Auto-scroll HANYA jika user sudah berada di paling bawah (tidak mengganggu saat membaca di atas)
     LaunchedEffect(chatFeed.size) {
         if (chatFeed.isNotEmpty()) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -434,6 +668,25 @@ fun WarRoomApp(
         )
     }
 
+    fun triggerSync(manual: Boolean = false) {
+        scope.launch {
+            if (manual) statusText = "Menyinkronkan aturan AI & mengecek update..."
+            val newCfg = syncConfigFromGitHub(context)
+            if (newCfg != null) {
+                config = newCfg
+            }
+            val upd = checkLatestApkUpdate(context)
+            availableUpdate = upd
+            if (manual) {
+                statusText = when {
+                    upd != null -> "Update tersedia (${upd.versionName})! Ketuk tombol Update."
+                    newCfg != null -> "Config AI tersinkronisasi. Aplikasi sudah versi terbaru."
+                    else -> "Gagal terhubung ke GitHub. Cek koneksi internet."
+                }
+            }
+        }
+    }
+
     fun runReplyQueue(queue: List<Int>, isTaggedCall: Boolean) {
         if (queue.isEmpty()) return
         activeJob?.cancel()
@@ -445,7 +698,8 @@ fun WarRoomApp(
 
             while (remaining.isNotEmpty() && isActive) {
                 val i = remaining.first()
-                val profile = profiles[i]
+                val currentCfg = config
+                val profile = currentCfg.profiles[i]
                 relayMuseIndex = i
                 val progress = "${queue.size - remaining.size + 1}/${queue.size}"
                 statusText = "($progress) ${profile.name} (${profile.role}) sedang merespons..."
@@ -459,22 +713,23 @@ fun WarRoomApp(
                         "${msg.sender}: ${msg.text}$attNote"
                     }
 
-                val anchor = "Tulis balasan atau hasil kerjamu langsung sebagai ${profile.name}:"
+                val teamNames = currentCfg.profiles.joinToString(", ") { it.name }
+                val anchor = "Balas langsung sebagai ${profile.name}:"
                 val prompt = buildString {
-                    appendLine("[Grup Diskusi War Room]")
-                    appendLine("Anggota: Commander (Pemimpin), Albedo (Eksekutor), Demiurge (Strategi), Sebastian (Kualitas).")
-                    appendLine("Peranmu (${profile.name}): ${profile.directive}")
+                    appendLine("[War Room — Tim AI Agent]")
+                    appendLine("Kamu adalah ${profile.name} (${profile.role}). Rekanmu: $teamNames. Pengguna dipanggil '${currentCfg.userName}'.")
+                    appendLine("Peranmu: ${profile.directive}")
                     if (isTaggedCall) {
-                        appendLine("Catatan: Commander memanggilmu secara khusus dengan @${profile.name}.")
+                        appendLine("Catatan: ${currentCfg.userName} memanggilmu secara khusus lewat @${profile.name}.")
                     }
                     appendLine()
-                    appendLine("Riwayat obrolan grup terbaru:")
+                    appendLine("Konteks obrolan terbaru:")
                     appendLine(recentHistory)
                     appendLine("---")
-                    appendLine("ATURAN WAJIB:")
-                    appendLine("1. Dilarang hanya menjawab 'siap', 'saya sependapat', atau 'akan saya siapkan'.")
-                    appendLine("2. Jika ada tugas/permintaan hasil (teks, foto, atau file), LANGSUNG buat dan kirimkan hasilnya di pesan ini.")
-                    appendLine("3. Tanggapi langsung perintah Commander dan pesan rekan sebelumnya secara ringkas dan tajam.")
+                    appendLine("GAYA & ATURAN AI AGENT:")
+                    currentCfg.rules.forEachIndexed { idx, rule ->
+                        appendLine("${idx + 1}. $rule")
+                    }
                     append(anchor)
                 }
 
@@ -500,8 +755,9 @@ fun WarRoomApp(
         }
     }
 
-    // Auto-resume HANYA untuk sisa antrean yang belum selesai saat aplikasi sempat tertutup
+    // Auto-sync config, cek update APK, dan lanjutkan antrean tertunda saat aplikasi dibuka
     LaunchedEffect(Unit) {
+        triggerSync(manual = false)
         if (initialState.pendingQueue.isNotEmpty() && chatFeed.isNotEmpty()) {
             delay(1500)
             runReplyQueue(queue = initialState.pendingQueue, isTaggedCall = initialState.pendingQueue.size < 3)
@@ -555,8 +811,9 @@ fun WarRoomApp(
                     color = MaterialTheme.colorScheme.background
                 ) {
                     Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                        // Baris status + tombol Sync & Reset
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -566,6 +823,14 @@ fun WarRoomApp(
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.weight(1f)
                             )
+                            TextButton(
+                                onClick = { triggerSync(manual = true) },
+                                enabled = !isUpdatingApp,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Sync", style = MaterialTheme.typography.labelSmall)
+                            }
                             if (!isRunning && chatFeed.isNotEmpty()) {
                                 TextButton(
                                     onClick = {
@@ -586,28 +851,85 @@ fun WarRoomApp(
                             }
                         }
 
+                        // Banner Update APK langsung di dalam aplikasi (muncul otomatis jika ada build baru)
+                        val upd = availableUpdate
+                        if (upd != null) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFF1E3A2F),
+                                border = BorderStroke(1.dp, Color(0xFF69F0AE).copy(alpha = 0.6f)),
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = if (isUpdatingApp) "Mengunduh update... $updateProgress%"
+                                        else "Tersedia ${upd.versionName}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color(0xFF69F0AE),
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Button(
+                                        onClick = {
+                                            val readyFile = cachedApkFile
+                                            if (readyFile != null && readyFile.exists()) {
+                                                statusText = installDownloadedApk(context, readyFile)
+                                                return@Button
+                                            }
+                                            isUpdatingApp = true
+                                            updateProgress = 0
+                                            scope.launch {
+                                                val file = downloadApkFile(context, upd.downloadUrl) { pct ->
+                                                    updateProgress = pct
+                                                }
+                                                isUpdatingApp = false
+                                                if (file != null) {
+                                                    cachedApkFile = file
+                                                    statusText = installDownloadedApk(context, file)
+                                                } else {
+                                                    statusText = "Gagal mengunduh APK update. Coba lagi."
+                                                }
+                                            }
+                                        },
+                                        enabled = !isUpdatingApp,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier.height(30.dp)
+                                    ) {
+                                        Text(
+                                            if (cachedApkFile != null) "Pasang" else "Update",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(chatFeed) { msg ->
-                                val isCommander = msg.sender == "Commander"
+                                val isUser = msg.sender == config.userName || msg.sender == "Tuan" || msg.sender == "Commander"
                                 val profile = profiles.find { it.name == msg.sender }
-                                val accentColor = if (isCommander) Color(0xFF82B1FF) else (profile?.accentColor ?: MaterialTheme.colorScheme.primary)
-                                val bubbleColor = if (isCommander) Color(0xFF1D2C4D) else (profile?.bubbleColor ?: MaterialTheme.colorScheme.surfaceVariant)
+                                val accentColor = if (isUser) Color(0xFF82B1FF) else (profile?.accentColor ?: MaterialTheme.colorScheme.primary)
+                                val bubbleColor = if (isUser) Color(0xFF1D2C4D) else (profile?.bubbleColor ?: MaterialTheme.colorScheme.surfaceVariant)
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = if (isCommander) Arrangement.End else Arrangement.Start
+                                    horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
                                 ) {
                                     Card(
-                                        modifier = Modifier.fillMaxWidth(if (isCommander) 0.85f else 0.94f),
+                                        modifier = Modifier.fillMaxWidth(if (isUser) 0.85f else 0.94f),
                                         shape = RoundedCornerShape(
                                             topStart = 14.dp,
                                             topEnd = 14.dp,
-                                            bottomStart = if (isCommander) 14.dp else 4.dp,
-                                            bottomEnd = if (isCommander) 4.dp else 14.dp
+                                            bottomStart = if (isUser) 14.dp else 4.dp,
+                                            bottomEnd = if (isUser) 4.dp else 14.dp
                                         ),
                                         colors = CardDefaults.cardColors(containerColor = bubbleColor),
                                         border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f))
@@ -624,7 +946,7 @@ fun WarRoomApp(
                                                     fontWeight = FontWeight.Bold,
                                                     color = accentColor
                                                 )
-                                                if (!isCommander) {
+                                                if (!isUser) {
                                                     TextButton(
                                                         onClick = {
                                                             clipboardManager.setText(AnnotatedString(msg.text))
@@ -724,7 +1046,6 @@ fun WarRoomApp(
                             }
                         }
 
-                        // Tombol pintas tag @Albedo, @Demiurge, @Sebastian
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -768,7 +1089,7 @@ fun WarRoomApp(
                                     onClick = {
                                         activeJob?.cancel()
                                         isRunning = false
-                                        statusText = "Dihentikan oleh Commander"
+                                        statusText = "Dihentikan oleh ${config.userName}"
                                         persist(remainingQueue = emptyList())
                                     },
                                     colors = ButtonDefaults.buttonColors(
@@ -782,7 +1103,7 @@ fun WarRoomApp(
                                     val order = commandInput.trim()
                                     if (order.isNotEmpty()) {
                                         commandInput = ""
-                                        chatFeed.add(ChatItem("Commander", "Pemimpin", order))
+                                        chatFeed.add(ChatItem(config.userName, "", order))
                                         val (queue, isTagged) = resolveReplyQueue(order, profiles)
                                         runReplyQueue(queue = queue, isTaggedCall = isTagged)
                                     }
