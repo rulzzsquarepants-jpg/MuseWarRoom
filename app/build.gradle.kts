@@ -11,11 +11,28 @@ android {
         applicationId = "com.warroom.museholder"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.0"
+
+        val runNum = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+        versionCode = runNum + 10
+        versionName = "2.$runNum"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("warroom.keystore")
+            storePassword = "warroom123"
+            keyAlias = "warroom"
+            keyPassword = "warroom123"
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
