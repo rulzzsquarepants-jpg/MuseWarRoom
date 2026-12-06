@@ -1,4 +1,5 @@
 const port = browser.runtime.connectNative("muse_bridge");
+let lastSentAvatarSrc = '';
 
 function findChatInput() {
   const candidates = [
@@ -130,6 +131,66 @@ function imageToBase64ViaCanvas(imgEl) {
   }
 }
 
+function findMuseAvatarElement(museName) {
+  const nameLower = (museName || '').toLowerCase();
+  const imgs = [...document.querySelectorAll('img')];
+  let bestEl = null;
+  let bestScore = 0;
+
+  for (const img of imgs) {
+    const src = (img.currentSrc || img.src || '').trim();
+    if (!src || src.startsWith('data:image/svg')) continue;
+
+    const rect = img.getBoundingClientRect();
+    const w = rect.width || img.naturalWidth || 0;
+    const h = rect.height || img.naturalHeight || 0;
+    if (w < 22 || h < 22 || w > 180 || h > 180) continue;
+
+    const ratio = w / h;
+    if (ratio < 0.7 || ratio > 1.4) continue;
+
+    const meta = `${img.alt || ''} ${img.className || ''} ${img.parentElement?.className || ''} ${src}`.toLowerCase();
+    if (meta.includes('favicon') || meta.includes('logo') || meta.includes('google')) continue;
+
+    let score = 1;
+    if (nameLower && meta.includes(nameLower)) score += 10;
+    if (/(avatar|profile|character|agent|muse|bot|portrait)/i.test(meta)) score += 5;
+
+    const style = window.getComputedStyle(img);
+    const br = parseFloat(style.borderRadius || '0');
+    if (style.borderRadius?.includes('%') || br >= 12) score += 3;
+
+    // Prioritaskan avatar di area atas/header atau area chat utama
+    if (rect.top >= 0 && rect.top <= window.innerHeight) score += 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestEl = img;
+    }
+  }
+
+  return bestEl;
+}
+
+async function syncMuseAvatar(museName) {
+  const imgEl = findMuseAvatarElement(museName);
+  if (!imgEl) return;
+  const src = imgEl.currentSrc || imgEl.src;
+  if (!src || src === lastSentAvatarSrc) return;
+
+  let data = await fetchAsBase64(src, 2 * 1024 * 1024);
+  if (!data || !data.base64) {
+    data = imageToBase64ViaCanvas(imgEl);
+  }
+  if (data && data.base64) {
+    lastSentAvatarSrc = src;
+    port.postMessage({
+      type: 'avatar',
+      dataBase64: data.base64
+    });
+  }
+}
+
 async function collectNewAttachments(beforeSnap) {
   const attachments = [];
   const fileExtRegex = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|mp4|mp3|wav|png|jpe?g|webp|gif)(\?|$)/i;
@@ -194,7 +255,7 @@ async function collectNewAttachments(beforeSnap) {
   return attachments;
 }
 
-function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
+function waitForReply(beforeText, sentPrompt, anchor, beforeSnap, museName) {
   let lastClean = '';
   let stableCount = 0;
   let elapsed = 0;
@@ -210,6 +271,7 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
       if (elapsed >= 90000) {
         finishing = true;
         clearInterval(timer);
+        await syncMuseAvatar(museName);
         const attachments = await collectNewAttachments(beforeSnap);
         port.postMessage({
           type: 'reply',
@@ -246,6 +308,7 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
     if (stableCount >= 2 || elapsed >= 90000) {
       finishing = true;
       clearInterval(timer);
+      await syncMuseAvatar(museName);
       const attachments = await collectNewAttachments(beforeSnap);
       port.postMessage({
         type: 'reply',
@@ -256,8 +319,15 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
   }, 500);
 }
 
+// Otomatis ambil foto profil begitu halaman Muse selesai dimuat
+setTimeout(() => syncMuseAvatar(''), 3000);
+setTimeout(() => syncMuseAvatar(''), 7000);
+
 port.onMessage.addListener((msg) => {
   if (msg && msg.type === 'send') {
+    const museName = msg.museName || '';
+    syncMuseAvatar(museName);
+
     const input = findChatInput();
     if (!input) {
       port.postMessage({
@@ -273,7 +343,7 @@ port.onMessage.addListener((msg) => {
     setInputText(input, msg.text);
     setTimeout(() => {
       triggerSend(input);
-      waitForReply(beforeText, msg.text, anchor, beforeSnap);
+      waitForReply(beforeText, msg.text, anchor, beforeSnap, museName);
     }, 120);
   }
 });
