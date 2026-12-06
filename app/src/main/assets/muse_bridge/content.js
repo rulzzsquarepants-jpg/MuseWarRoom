@@ -44,11 +44,20 @@ function findChatInput() {
     ...document.querySelectorAll('input[type="text"]')
   ];
   return candidates.find(el => {
-    const rect = el.getBoundingClientRect();
     const ph = (el.getAttribute('placeholder') || '').toLowerCase();
     if (ph.includes('search') || ph.includes('cari')) return false;
-    return rect.width > 50 && rect.height > 15 && !el.disabled;
+    if (el.disabled) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const rect = el.getBoundingClientRect();
+    return (rect.width > 40 && rect.height > 12) || ph.includes('pesan') || ph.includes('message');
   });
+}
+
+function getInputText(el) {
+  if (!el) return '';
+  if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') return (el.value || '').trim();
+  return (el.innerText || el.textContent || '').trim();
 }
 
 function setInputText(el, text) {
@@ -63,8 +72,12 @@ function setInputText(el, text) {
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   } else {
-    el.innerText = text;
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.textContent = text;
+    try {
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    } catch (_) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
   }
 }
 
@@ -111,20 +124,42 @@ function attachFilesToPage(attachments, inputEl) {
   }
 }
 
+function clickSendButtonNear(el) {
+  const container = el.closest('form') || el.parentElement?.parentElement?.parentElement || document.body;
+  const buttons = [...container.querySelectorAll('button:not([disabled])')];
+  const sendBtn = buttons.reverse().find(b => {
+    const label = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.innerText || ''}`.toLowerCase();
+    if (/(attach|upload|plus|add|mic|voice|record|call|menu)/i.test(label)) return false;
+    return true;
+  });
+  if (sendBtn) {
+    sendBtn.click();
+    return true;
+  }
+  return false;
+}
+
 function triggerSend(el) {
+  el.focus();
   el.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true
+  }));
+  el.dispatchEvent(new KeyboardEvent('keyup', {
     key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
   }));
 
   setTimeout(() => {
-    const stillHasText = (el.value || el.innerText || '').trim().length > 0;
-    if (stillHasText) {
-      const form = el.closest('form') || el.parentElement?.parentElement;
-      const buttons = form ? [...form.querySelectorAll('button')] : [];
-      const sendBtn = buttons.reverse().find(b => !b.disabled);
-      if (sendBtn) sendBtn.click();
+    if (getInputText(el).length > 0) {
+      clickSendButtonNear(el);
     }
-  }, 200);
+  }, 180);
+
+  setTimeout(() => {
+    if (getInputText(el).length > 0) {
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      clickSendButtonNear(el);
+    }
+  }, 650);
 }
 
 function cleanReplyText(raw) {
@@ -137,6 +172,7 @@ function cleanReplyText(raw) {
 
   text = text
     .replace(/^\s*Anda:\s*/gim, '')
+    .replace(/^\s*\.{3}\s*$/gm, '')
     .replace(/\bmasih mengirim\b/gi, '')
     .replace(/\bmengirim\.\.\.\b/gi, '')
     .replace(/\bsedang bekerja\b/gi, '')
@@ -345,13 +381,14 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap, museName, isDe
   let stableCount = 0;
   let elapsed = 0;
   let finishing = false;
+  const POLL_MS = 300;
   const MAX_WAIT_MS = isDeepMode ? 300000 : 90000;
-  const REQUIRED_STABLE = isDeepMode ? 4 : 2;
+  const REQUIRED_STABLE = isDeepMode ? 5 : 2;
 
   const timer = setInterval(async () => {
     if (finishing) return;
-    elapsed += 500;
-    if (elapsed < 1000) return;
+    elapsed += POLL_MS;
+    if (elapsed < 600) return;
 
     const currentText = (document.body.innerText || '').trim();
 
@@ -405,7 +442,7 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap, museName, isDe
         attachments
       });
     }
-  }, 500);
+  }, POLL_MS);
 }
 
 function scrapeBountyPage() {
@@ -499,7 +536,7 @@ function handleNativeMessage(msg) {
     const outgoingAtts = Array.isArray(msg.attachments) ? msg.attachments : [];
 
     const hasAttached = attachFilesToPage(outgoingAtts, input);
-    const sendDelay = hasAttached ? 1500 : 120;
+    const sendDelay = hasAttached ? 1400 : 100;
 
     setInputText(input, msg.text);
     setTimeout(() => {
