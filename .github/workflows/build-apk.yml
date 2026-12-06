@@ -37,6 +37,15 @@ jobs:
           gradle-version: '8.7'
       - name: Build Debug APK
         run: gradle assembleDebug
+      - name: Publish Direct Release APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION_CODE=$((GITHUB_RUN_NUMBER + 10))
+          gh release create "v$VERSION_CODE" app/build/outputs/apk/debug/app-debug.apk \
+            --title "Muse War Room v2.$GITHUB_RUN_NUMBER" \
+            --notes "Update otomatis untuk aplikasi Muse War Room." \
+            --latest
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
