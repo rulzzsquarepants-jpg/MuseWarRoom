@@ -9,24 +9,30 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
+import kotlinx.coroutines.*
+import org.json.JSONObject
 import org.mozilla.geckoview.GeckoRuntime
 import org.mozilla.geckoview.GeckoSession
 import org.mozilla.geckoview.GeckoSessionSettings
 import org.mozilla.geckoview.GeckoView
+import org.mozilla.geckoview.WebExtension
 
 data class ChatItem(val sender: String, val text: String)
 
 class MainActivity : ComponentActivity() {
     private lateinit var runtime: GeckoRuntime
     private val sessions = mutableListOf<GeckoSession>()
+    private val ports = arrayOfNulls<WebExtension.Port>(3)
+    private val pendingReplies = arrayOfNulls<CompletableDeferred<String>>(3)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runtime = GeckoRuntime.create(this)
 
-        // Buat 3 container terpisah untuk 3 akun Muse AI
         val slotIds = listOf("muse_1", "muse_2", "muse_3")
         slotIds.forEach { id ->
             val settings = GeckoSessionSettings.Builder()
@@ -39,22 +45,95 @@ class MainActivity : ComponentActivity() {
             sessions.add(session)
         }
 
+        runtime.webExtensionController
+            .ensureBuiltIn("resource://android/assets/muse_bridge/", "muse-bridge@warroom.app")
+            .accept(
+                { extension ->
+                    if (extension != null) {
+                        sessions.forEachIndexed { index, session ->
+                            attachBridge(session, extension, index)
+                        }
+                    }
+                },
+                { /* ignore */ }
+            )
+
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
-                WarRoomApp(sessions)
+                WarRoomApp(
+                    sessions = sessions,
+                    onSendToMuse = { index, prompt -> sendToMuse(index, prompt) }
+                )
             }
         }
+    }
+
+    private fun attachBridge(session: GeckoSession, extension: WebExtension, index: Int) {
+        session.webExtensionController.setMessageDelegate(
+            extension,
+            object : WebExtension.MessageDelegate {
+                override fun onConnect(port: WebExtension.Port) {
+                    ports[index] = port
+                    port.setDelegate(object : WebExtension.PortDelegate {
+                        override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                            val json = message as? JSONObject ?: return
+                            if (json.optString("type") == "reply") {
+                                val text = json.optString("text", "")
+                                pendingReplies[index]?.complete(text)
+                            }
+                        }
+
+                        override fun onDisconnect(port: WebExtension.Port) {
+                            if (ports[index] == port) ports[index] = null
+                        }
+                    })
+                }
+            },
+            "muse_bridge"
+        )
+    }
+
+    private suspend fun sendToMuse(index: Int, prompt: String): String {
+        val port = ports[index]
+            ?: return "[Muse ${index + 1} belum terhubung. Coba buka tab Muse ${index + 1} dan refresh halamannya]"
+
+        val deferred = CompletableDeferred<String>()
+        pendingReplies[index] = deferred
+
+        val payload = JSONObject().apply {
+            put("type", "send")
+            put("text", prompt)
+        }
+
+        withContext(Dispatchers.Main) {
+            port.postMessage(payload)
+        }
+
+        return withTimeoutOrNull(75_000L) { deferred.await() }
+            ?: "[Muse ${index + 1} tidak merespons dalam 75 detik]"
     }
 }
 
 @Composable
-fun WarRoomApp(sessions: List<GeckoSession>) {
+fun WarRoomApp(
+    sessions: List<GeckoSession>,
+    onSendToMuse: suspend (Int, String) -> String
+) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val tabs = listOf("War Room", "Muse 1", "Muse 2", "Muse 3")
     var commandInput by remember { mutableStateOf("") }
+    var statusText by remember { mutableStateOf("Siap menerima perintah") }
+    var isRunning by remember { mutableStateOf(false) }
     val chatFeed = remember { mutableStateListOf<ChatItem>() }
+    val scope = rememberCoroutineScope()
+    var activeJob by remember { mutableStateOf<Job?>(null) }
 
     Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .imePadding(),
         topBar = {
             TabRow(selectedTabIndex = selectedTab) {
                 tabs.forEachIndexed { index, title ->
@@ -68,51 +147,97 @@ fun WarRoomApp(sessions: List<GeckoSession>) {
         }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
+            // Semua 3 layar Muse tetap aktif di latar belakang agar skrip kurir tidak tidur
+            sessions.forEachIndexed { idx, session ->
+                val isVisible = selectedTab == idx + 1
+                AndroidView(
+                    factory = { ctx -> GeckoView(ctx).apply { setSession(session) } },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (isVisible) 1f else 0f)
+                        .zIndex(if (isVisible) 2f else 0f)
+                )
+            }
+
+            // Layar War Room
             if (selectedTab == 0) {
-                // Layar War Room (Commander)
-                Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
-                    LazyColumn(modifier = Modifier.weight(1f)) {
-                        items(chatFeed) { msg ->
-                            Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                                Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(msg.sender, style = MaterialTheme.typography.labelMedium)
-                                    Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                Surface(
+                    modifier = Modifier.fillMaxSize().zIndex(3f),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    Column(modifier = Modifier.fillMaxSize().padding(12.dp)) {
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                        LazyColumn(modifier = Modifier.weight(1f)) {
+                            items(chatFeed) { msg ->
+                                Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Text(msg.sender, style = MaterialTheme.typography.labelMedium)
+                                        Text(msg.text, style = MaterialTheme.typography.bodyMedium)
+                                    }
+                                }
+                            }
+                        }
+                        Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                            OutlinedTextField(
+                                value = commandInput,
+                                onValueChange = { commandInput = it },
+                                placeholder = { Text("Kirim perintah ke 3 Muse...") },
+                                enabled = !isRunning,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            if (isRunning) {
+                                Button(
+                                    onClick = {
+                                        activeJob?.cancel()
+                                        isRunning = false
+                                        statusText = "Diskusi dihentikan oleh Commander"
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.colorScheme.error
+                                    )
+                                ) {
+                                    Text("Stop")
+                                }
+                            } else {
+                                Button(onClick = {
+                                    val order = commandInput.trim()
+                                    if (order.isNotEmpty()) {
+                                        commandInput = ""
+                                        chatFeed.add(ChatItem("Commander", order))
+                                        isRunning = true
+                                        activeJob = scope.launch {
+                                            var lastSpeaker = "Commander"
+                                            var lastMessage = order
+                                            val rounds = 2
+
+                                            for (round in 1..rounds) {
+                                                for (i in 0..2) {
+                                                    statusText = "Ronde $round: Menunggu Muse ${i + 1} menjawab..."
+                                                    val prompt = "[War Room Ronde $round] $lastSpeaker berkata: \"$lastMessage\". Berikan tanggapan singkatmu."
+                                                    val reply = onSendToMuse(i, prompt)
+                                                    chatFeed.add(ChatItem("Muse ${i + 1}", reply))
+                                                    lastSpeaker = "Muse ${i + 1}"
+                                                    lastMessage = reply
+                                                    delay(1500)
+                                                }
+                                            }
+                                            isRunning = false
+                                            statusText = "Diskusi selesai (2 ronde)"
+                                        }
+                                    }
+                                }) {
+                                    Text("Kirim")
                                 }
                             }
                         }
                     }
-                    Row(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                        OutlinedTextField(
-                            value = commandInput,
-                            onValueChange = { commandInput = it },
-                            placeholder = { Text("Kirim perintah ke 3 Muse...") },
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Button(onClick = {
-                            if (commandInput.isNotBlank()) {
-                                chatFeed.add(ChatItem("Commander", commandInput))
-                                commandInput = ""
-                            }
-                        }) {
-                            Text("Kirim")
-                        }
-                    }
                 }
-            } else {
-                // Layar Login masing-masing akun Muse (Tab 1, 2, 3)
-                val currentSession = sessions[selectedTab - 1]
-                AndroidView(
-                    factory = { ctx ->
-                        GeckoView(ctx).apply { setSession(currentSession) }
-                    },
-                    update = { view ->
-                        if (view.session != currentSession) {
-                            view.setSession(currentSession)
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
             }
         }
     }
