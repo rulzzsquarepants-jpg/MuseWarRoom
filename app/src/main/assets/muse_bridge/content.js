@@ -116,16 +116,21 @@ function cleanReplyText(raw) {
 }
 
 function isPageBusy(fullText) {
-  const tail = fullText.slice(-300).toLowerCase();
+  const tail = fullText.slice(-400).toLowerCase();
   return (
     tail.includes('masih mengirim') ||
     tail.includes('mengirim...') ||
     tail.includes('sedang bekerja') ||
     tail.includes('sedang mengetik') ||
     tail.includes('sedang memproses') ||
+    tail.includes('sedang mencari') ||
+    tail.includes('sedang menjalankan') ||
     tail.includes('sending') ||
     tail.includes('thinking') ||
-    tail.includes('generating')
+    tail.includes('generating') ||
+    tail.includes('searching') ||
+    tail.includes('running') ||
+    tail.includes('loading')
   );
 }
 
@@ -240,235 +245,4 @@ async function syncMuseAvatar(museName) {
 
 async function collectNewAttachments(beforeSnap) {
   const attachments = [];
-  const fileExtRegex = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|mp4|mp3|wav|png|jpe?g|webp|gif)(\?|$)/i;
-
-  const newImgs = [...document.querySelectorAll('img')].filter(el => {
-    const src = el.currentSrc || el.src;
-    if (!src || beforeSnap.imgs.has(src)) return false;
-    const w = el.naturalWidth || el.getBoundingClientRect().width;
-    const h = el.naturalHeight || el.getBoundingClientRect().height;
-    return w >= 90 && h >= 90;
-  }).slice(0, 3);
-
-  for (let i = 0; i < newImgs.length; i++) {
-    const imgEl = newImgs[i];
-    const src = imgEl.currentSrc || imgEl.src;
-    let data = await fetchAsBase64(src);
-    if (!data || !data.base64) {
-      data = imageToBase64ViaCanvas(imgEl);
-    }
-    const ext = data?.mime?.includes('jpeg') ? 'jpg'
-      : data?.mime?.includes('webp') ? 'webp'
-      : 'png';
-    attachments.push({
-      type: 'image',
-      name: (imgEl.alt && imgEl.alt.trim().length > 1 ? imgEl.alt.trim().slice(0, 30) : `foto_${i + 1}`) + `.${ext}`,
-      url: src.startsWith('http') ? src : '',
-      dataBase64: data?.base64 || ''
-    });
-  }
-
-  const newLinks = [...document.querySelectorAll('a[href]')].filter(el => {
-    const href = el.href;
-    if (!href || beforeSnap.links.has(href)) return false;
-    const isDownload = el.hasAttribute('download')
-      || href.startsWith('blob:')
-      || fileExtRegex.test(href)
-      || /download|export|file|artifact/i.test(href);
-    return isDownload;
-  }).slice(0, 4);
-
-  for (let i = 0; i < newLinks.length; i++) {
-    const a = newLinks[i];
-    const href = a.href;
-    const rawName = (a.getAttribute('download') || a.innerText || '').trim();
-    const fallbackName = href.split('/').pop()?.split('?')[0] || `file_${i + 1}`;
-    const name = (rawName.length > 0 && rawName.length <= 60) ? rawName : fallbackName;
-
-    let dataBase64 = '';
-    if (href.startsWith('blob:')) {
-      const blobData = await fetchAsBase64(href);
-      dataBase64 = blobData?.base64 || '';
-    }
-
-    attachments.push({
-      type: 'file',
-      name,
-      url: href.startsWith('http') ? href : '',
-      dataBase64
-    });
-  }
-
-  return attachments;
-}
-
-function waitForReply(beforeText, sentPrompt, anchor, beforeSnap, museName) {
-  let lastClean = '';
-  let stableCount = 0;
-  let elapsed = 0;
-  let finishing = false;
-
-  const timer = setInterval(async () => {
-    if (finishing) return;
-    elapsed += 500;
-    const currentText = (document.body.innerText || '').trim();
-
-    if (isPageBusy(currentText)) {
-      stableCount = 0;
-      if (elapsed >= 90000) {
-        finishing = true;
-        clearInterval(timer);
-        await syncMuseAvatar(museName);
-        const attachments = await collectNewAttachments(beforeSnap);
-        port.postMessage({
-          type: 'reply',
-          text: lastClean || '[Waktu tunggu habis]',
-          attachments
-        });
-      }
-      return;
-    }
-
-    let afterPrompt = '';
-    const anchorIdx = anchor ? currentText.lastIndexOf(anchor) : -1;
-    if (anchorIdx !== -1) {
-      afterPrompt = currentText.slice(anchorIdx + anchor.length);
-    } else if (currentText.length > beforeText.length) {
-      afterPrompt = currentText.slice(beforeText.length).replace(sentPrompt, '');
-    }
-
-    const cleaned = cleanReplyText(afterPrompt);
-    const hasNewImg = [...document.querySelectorAll('img')].some(el => {
-      const src = el.currentSrc || el.src;
-      return src && !beforeSnap.imgs.has(src) && (el.naturalWidth || 0) >= 90;
-    });
-
-    if (cleaned.length >= 2 || hasNewImg) {
-      if (cleaned === lastClean) {
-        stableCount++;
-      } else {
-        lastClean = cleaned;
-        stableCount = 0;
-      }
-    }
-
-    if (stableCount >= 2 || elapsed >= 90000) {
-      finishing = true;
-      clearInterval(timer);
-      await syncMuseAvatar(museName);
-      const attachments = await collectNewAttachments(beforeSnap);
-      port.postMessage({
-        type: 'reply',
-        text: lastClean || (attachments.length > 0 ? '[Mengirim lampiran]' : '[Belum ada balasan terbaca]'),
-        attachments
-      });
-    }
-  }, 500);
-}
-
-function scrapeBountyPage() {
-  const h1 = document.querySelector('h1');
-  const title = (h1?.innerText || document.title || 'Bounty make.fun').trim();
-  const mainEl = document.querySelector('main') || document.body;
-  const rawText = (mainEl?.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
-  return {
-    title,
-    url: window.location.href,
-    text: rawText.slice(0, 2600)
-  };
-}
-
-function fillBountySubmission(answerText) {
-  const fillNow = () => {
-    const input = findChatInput();
-    if (input) {
-      input.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setInputText(input, answerText);
-      port.postMessage({
-        type: 'bounty_filled',
-        success: true,
-        message: 'Jawaban ditempel ke kotak submit! Silakan cek lalu tekan Submit.'
-      });
-      return true;
-    }
-    return false;
-  };
-
-  if (fillNow()) return;
-
-  // Jika form belum terbuka, coba klik tombol "Submit an entry" dulu
-  const buttons = [...document.querySelectorAll('button, a')];
-  const openBtn = buttons.find(b => /submit an entry|enter bounty|submit entry/i.test(b.innerText || ''));
-  if (openBtn) {
-    openBtn.click();
-    setTimeout(() => {
-      if (!fillNow()) {
-        port.postMessage({
-          type: 'bounty_filled',
-          success: false,
-          message: 'Kotak submit belum tampil. Jawaban sudah disalin—tempel manual ya.'
-        });
-      }
-    }, 800);
-  } else {
-    port.postMessage({
-      type: 'bounty_filled',
-      success: false,
-      message: 'Buka dulu halaman Submit entry. Jawaban sudah disalin ke clipboard.'
-    });
-  }
-}
-
-if (!isMakeFun) {
-  setTimeout(() => syncMuseAvatar(''), 3000);
-  setTimeout(() => syncMuseAvatar(''), 7000);
-}
-
-port.onMessage.addListener((msg) => {
-  if (!msg) return;
-
-  if (msg.type === 'scrape_bounty') {
-    const data = scrapeBountyPage();
-    port.postMessage({
-      type: 'bounty_scraped',
-      title: data.title,
-      url: data.url,
-      text: data.text
-    });
-    return;
-  }
-
-  if (msg.type === 'fill_bounty') {
-    fillBountySubmission(msg.text || '');
-    return;
-  }
-
-  if (msg.type === 'send') {
-    const museName = msg.museName || '';
-    syncMuseAvatar(museName);
-
-    const input = findChatInput();
-    if (!input) {
-      port.postMessage({
-        type: 'reply',
-        text: '[Kotak chat tidak ditemukan. Buka tab Muse ini dulu]',
-        attachments: []
-      });
-      return;
-    }
-
-    const beforeText = (document.body.innerText || '').trim();
-    const beforeSnap = snapshotMedia();
-    const anchor = msg.anchor || '';
-    const outgoingAtts = Array.isArray(msg.attachments) ? msg.attachments : [];
-
-    const hasAttached = attachFilesToPage(outgoingAtts, input);
-    const sendDelay = hasAttached ? 1500 : 120;
-
-    setInputText(input, msg.text);
-    setTimeout(() => {
-      triggerSend(input);
-      waitForReply(beforeText, msg.text, anchor, beforeSnap, museName);
-    }, sendDelay);
-  }
-});
+  const fileExtRegex = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|mp4|mp3|wav|png|jpe?g|webp|gif)(\?
