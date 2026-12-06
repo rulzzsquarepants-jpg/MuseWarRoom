@@ -13,6 +13,8 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
 import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -483,13 +485,18 @@ class MainActivity : ComponentActivity() {
 
         listOf("muse_1", "muse_2", "muse_3").forEach { id ->
             val settings = GeckoSessionSettings.Builder().contextId("container_$id").build()
-            sessions.add(GeckoSession(settings).apply { open(runtime) })
+            sessions.add(GeckoSession(settings).apply {
+                open(runtime)
+                setActive(true)
+            })
         }
 
         val bountySettings = GeckoSessionSettings.Builder().contextId("container_bounty").build()
-        bountySession = GeckoSession(bountySettings).apply { open(runtime) }
+        bountySession = GeckoSession(bountySettings).apply {
+            open(runtime)
+            setActive(false)
+        }
 
-        // Pasang bridge DULU baru muat URL agar tidak kena race condition!
         runtime.webExtensionController
             .ensureBuiltIn("resource://android/assets/muse_bridge/", "muse-bridge@warroom.app")
             .accept(
@@ -672,6 +679,8 @@ class MainActivity : ComponentActivity() {
         attachments: List<AttachmentItem>,
         isDeepMode: Boolean
     ): MuseReply {
+        withContext(Dispatchers.Main) { sessions[index].setActive(true) }
+
         var waited = 0
         var reloadedOnce = false
         while (ports[index] == null && waited < 22_000) {
@@ -808,8 +817,7 @@ fun WarRoomApp(
 
     val tabs = listOf("Room") + profiles.map { it.name } + listOf("Bounty")
     var selectedTab by remember { mutableIntStateOf(0) }
-    var relayMuseIndex by remember { mutableIntStateOf(0) }
-    var activeResponderIdx by remember { mutableIntStateOf(-1) }
+    val activeResponders = remember { mutableStateListOf<Int>() }
     var commandInput by remember { mutableStateOf("") }
     val pendingAttachments = remember { mutableStateListOf<AttachmentItem>() }
     var statusText by remember { mutableStateOf("Neural Link Aktif • Siap") }
@@ -838,20 +846,17 @@ fun WarRoomApp(
         }
     }
 
-    val targetMuseIndex = if (selectedTab in 1..3) selectedTab - 1 else relayMuseIndex
-    val targetSession = if (selectedTab == 4) bountySession else sessions[targetMuseIndex]
-
     val ambientColor = when {
-        isRunning && activeResponderIdx in 0..2 -> profiles[activeResponderIdx].accentColor
+        isRunning && activeResponders.isNotEmpty() -> profiles[activeResponders.first()].accentColor
         selectedTab in 1..3 -> profiles[selectedTab - 1].accentColor
         selectedTab == 4 -> BountyAccent
         else -> Color(0xFF7C3AED)
     }
 
-    LaunchedEffect(selectedTab, targetMuseIndex) {
-        val showBounty = selectedTab == 4
-        bountySession.setActive(showBounty)
-        sessions.forEachIndexed { idx, s -> s.setActive(!showBounty && idx == targetMuseIndex) }
+    LaunchedEffect(selectedTab) {
+        // Semua 3 Muse dijaga tetap aktif agar kurir & respons real-time tanpa perlu buka tab
+        sessions.forEach { it.setActive(true) }
+        bountySession.setActive(selectedTab == 4)
     }
 
     LaunchedEffect(bountyBanner) {
@@ -897,71 +902,106 @@ fun WarRoomApp(
         if (queue.isEmpty()) return
         activeJob?.cancel()
         isRunning = true
+        activeResponders.clear()
         persist(queue)
 
         activeJob = scope.launch {
-            val remaining = queue.toMutableList()
-            while (remaining.isNotEmpty() && isActive) {
-                val i = remaining.first()
-                val currentCfg = config
-                val profile = currentCfg.profiles[i]
-                relayMuseIndex = i
-                activeResponderIdx = i
-                val progress = "${queue.size - remaining.size + 1}/${queue.size}"
-                val modeTag = if (isBountyMode) "Bounty" else "Node"
-                statusText = "$modeTag $progress • ${profile.name} sedang memproses..."
-                delay(350)
-
-                val recentHistory = if (isBountyMode) {
-                    chatFeed.takeLast(6).joinToString("\n\n") { msg ->
-                        val attNote = if (msg.attachments.isNotEmpty()) "\n[Lampiran: ${msg.attachments.joinToString { it.name }}]" else ""
-                        "${msg.sender}: ${msg.text}$attNote"
-                    }
-                } else {
-                    chatFeed.takeLast(3).joinToString("\n") { msg ->
-                        val shortText = if (msg.text.length > 350) msg.text.take(350) + "..." else msg.text
-                        "${msg.sender}: $shortText"
+            if (!isBountyMode && queue.size > 1) {
+                // MODE CEPAT PARALEL: Kirim serentak ke semua Muse yang dituju
+                activeResponders.addAll(queue)
+                statusText = "Mode Cepat • Mengirim serentak ke ${queue.size} AI..."
+                val snapshotHistory = chatFeed.takeLast(3).joinToString("\n") { msg ->
+                    val shortText = if (msg.text.length > 350) msg.text.take(350) + "..." else msg.text
+                    "${msg.sender}: $shortText"
+                }
+                val jobs = queue.map { i ->
+                    launch {
+                        val currentCfg = config
+                        val profile = currentCfg.profiles[i]
+                        val teamNames = currentCfg.profiles.joinToString(", ") { it.name }
+                        val turnId = ((System.currentTimeMillis() + i * 37) % 10000).toInt()
+                        val anchor = "[#$turnId] Balas sebagai ${profile.name}:"
+                        val prompt = buildString {
+                            appendLine("Kamu ${profile.name} di grup AI bersama $teamNames (pengguna: ${currentCfg.userName}).")
+                            appendLine("Jawab singkat, natural, langsung ke inti. JANGAN browsing atau jalankan tool apa pun.")
+                            appendLine()
+                            appendLine(snapshotHistory)
+                            appendLine()
+                            append(anchor)
+                        }
+                        val reply = onSendToMuse(i, prompt, anchor, profile.name, outgoingAttachments, false)
+                        if (isActive) {
+                            chatFeed.add(ChatItem(profile.name, profile.role, reply.text, reply.attachments))
+                            activeResponders.remove(i)
+                            persist(activeResponders.toList())
+                        }
                     }
                 }
+                jobs.joinAll()
+            } else {
+                // MODE BERANTAI (Bounty / 1 Muse): Saling membaca hasil sebelumnya
+                val remaining = queue.toMutableList()
+                while (remaining.isNotEmpty() && isActive) {
+                    val i = remaining.first()
+                    val currentCfg = config
+                    val profile = currentCfg.profiles[i]
+                    activeResponders.clear()
+                    activeResponders.add(i)
+                    val progress = "${queue.size - remaining.size + 1}/${queue.size}"
+                    val modeTag = if (isBountyMode) "Bounty" else "Node"
+                    statusText = "$modeTag $progress • ${profile.name} sedang memproses..."
 
-                val teamNames = currentCfg.profiles.joinToString(", ") { it.name }
-                val turnId = (System.currentTimeMillis() % 10000).toInt()
-                val anchor = "[#$turnId] Balas sebagai ${profile.name}:"
+                    val recentHistory = if (isBountyMode) {
+                        chatFeed.takeLast(6).joinToString("\n\n") { msg ->
+                            val attNote = if (msg.attachments.isNotEmpty()) "\n[Lampiran: ${msg.attachments.joinToString { it.name }}]" else ""
+                            "${msg.sender}: ${msg.text}$attNote"
+                        }
+                    } else {
+                        chatFeed.takeLast(3).joinToString("\n") { msg ->
+                            val shortText = if (msg.text.length > 350) msg.text.take(350) + "..." else msg.text
+                            "${msg.sender}: $shortText"
+                        }
+                    }
 
-                val prompt = if (isBountyMode) {
-                    buildString {
-                        appendLine("[War Room — Mode Bounty]")
-                        appendLine("Kamu adalah ${profile.name}. Rekanmu: $teamNames. Pengguna: '${currentCfg.userName}'.")
-                        appendLine("Instruksi: ${profile.directive}")
-                        appendLine()
-                        appendLine(recentHistory)
-                        appendLine("---")
-                        currentCfg.rules.forEachIndexed { idx, rule -> appendLine("${idx + 1}. $rule") }
-                        append(anchor)
+                    val teamNames = currentCfg.profiles.joinToString(", ") { it.name }
+                    val turnId = ((System.currentTimeMillis() + i * 37) % 10000).toInt()
+                    val anchor = "[#$turnId] Balas sebagai ${profile.name}:"
+
+                    val prompt = if (isBountyMode) {
+                        buildString {
+                            appendLine("[War Room — Mode Bounty]")
+                            appendLine("Kamu adalah ${profile.name}. Rekanmu: $teamNames. Pengguna: '${currentCfg.userName}'.")
+                            appendLine("Instruksi: ${profile.directive}")
+                            appendLine()
+                            appendLine(recentHistory)
+                            appendLine("---")
+                            currentCfg.rules.forEachIndexed { idx, rule -> appendLine("${idx + 1}. $rule") }
+                            append(anchor)
+                        }
+                    } else {
+                        buildString {
+                            appendLine("Kamu ${profile.name} di grup AI bersama $teamNames (pengguna: ${currentCfg.userName}).")
+                            appendLine("Jawab singkat, natural, langsung ke inti. JANGAN browsing atau jalankan tool apa pun.")
+                            appendLine()
+                            appendLine(recentHistory)
+                            appendLine()
+                            append(anchor)
+                        }
                     }
-                } else {
-                    buildString {
-                        appendLine("Kamu ${profile.name} di grup AI bersama $teamNames (pengguna: ${currentCfg.userName}).")
-                        appendLine("Jawab singkat, natural, langsung ke inti. JANGAN browsing atau jalankan tool apa pun.")
-                        appendLine()
-                        appendLine(recentHistory)
-                        appendLine()
-                        append(anchor)
-                    }
+
+                    val reply = onSendToMuse(i, prompt, anchor, profile.name, outgoingAttachments, isBountyMode)
+                    if (!isActive) break
+
+                    chatFeed.add(ChatItem(profile.name, profile.role, reply.text, reply.attachments))
+                    remaining.removeAt(0)
+                    persist(remaining)
+                    if (remaining.isNotEmpty()) delay(200)
                 }
-
-                val reply = onSendToMuse(i, prompt, anchor, profile.name, outgoingAttachments, isBountyMode)
-                if (!isActive) break
-
-                chatFeed.add(ChatItem(profile.name, profile.role, reply.text, reply.attachments))
-                remaining.removeAt(0)
-                persist(remaining)
-                if (remaining.isNotEmpty()) delay(300)
             }
 
             isRunning = false
-            activeResponderIdx = -1
-            statusText = if (isTaggedCall) "Selesai • Pakai @Nama untuk panggil cepat" else "Semua AI sudah merespons (1x)"
+            activeResponders.clear()
+            statusText = if (isTaggedCall) "Selesai • Pakai @Nama untuk panggil cepat" else "Semua AI sudah merespons"
             persist(emptyList())
         }
     }
@@ -1079,29 +1119,44 @@ fun WarRoomApp(
 
             // Area Konten Utama
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                // 4 GeckoView terpisah yang tetap VISIBLE (digeser keluar layar saat tidak dipilih agar tidak dibekukan Android)
                 AndroidView(
                     factory = { ctx ->
-                        GeckoView(ctx).apply {
-                            isFocusable = true
-                            isFocusableInTouchMode = true
-                            setSession(targetSession)
+                        FrameLayout(ctx).apply {
+                            val allSessions = sessions + bountySession
+                            allSessions.forEach { sess ->
+                                val gv = GeckoView(ctx).apply {
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    setSession(sess)
+                                }
+                                addView(gv)
+                            }
                         }
                     },
-                    update = { view ->
-                        if (view.session != targetSession) {
-                            if (view.session != null) view.releaseSession()
-                            view.setSession(targetSession)
+                    update = { container ->
+                        val activeWebIdx = if (selectedTab in 1..4) selectedTab - 1 else -1
+                        val offscreenX = (container.width.takeIf { it > 0 } ?: 3000) * 3f
+                        for (i in 0 until container.childCount) {
+                            val gv = container.getChildAt(i)
+                            val isShown = i == activeWebIdx
+                            gv.visibility = View.VISIBLE
+                            gv.translationX = if (isShown) 0f else offscreenX
+                            gv.isEnabled = isShown
+                            gv.isFocusable = isShown
+                            gv.isFocusableInTouchMode = isShown
+                            if (isShown) {
+                                gv.bringToFront()
+                                gv.requestFocus()
+                            }
                         }
-                        val showWeb = selectedTab != 0
-                        view.visibility = if (showWeb) View.VISIBLE else View.INVISIBLE
-                        view.isFocusable = showWeb
-                        view.isFocusableInTouchMode = showWeb
-                        if (showWeb) view.requestFocus()
                     },
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Tombol Reload Melayang untuk Tab Muse 1..3
+                // Tombol Reload Melayang untuk Tab Muse 1..3 (diposisikan lebih tinggi agar tidak menutupi tombol kirim)
                 if (selectedTab in 1..3) {
                     Surface(
                         shape = CircleShape,
@@ -1109,7 +1164,7 @@ fun WarRoomApp(
                         border = BorderStroke(1.dp, GlassBorder),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 14.dp, bottom = 72.dp)
+                            .padding(end = 12.dp, bottom = 128.dp)
                             .size(40.dp)
                             .clip(CircleShape)
                             .clickable {
@@ -1366,17 +1421,19 @@ fun WarRoomApp(
                                     }
                                 }
 
-                                if (isRunning && activeResponderIdx in 0..2) {
+                                if (isRunning && activeResponders.isNotEmpty()) {
                                     item {
-                                        val activeProfile = profiles[activeResponderIdx]
+                                        val firstIdx = activeResponders.first()
+                                        val firstProfile = profiles[firstIdx]
+                                        val typingNames = activeResponders.map { profiles[it].name }.joinToString(", ")
                                         Row(verticalAlignment = Alignment.CenterVertically) {
-                                            MuseAvatar(activeResponderIdx, activeProfile.name, activeProfile.accentColor, avatarVersions.getOrElse(activeResponderIdx) { 0L }, 36.dp)
+                                            MuseAvatar(firstIdx, firstProfile.name, firstProfile.accentColor, avatarVersions.getOrElse(firstIdx) { 0L }, 36.dp)
                                             Spacer(Modifier.width(8.dp))
-                                            Surface(shape = RoundedCornerShape(14.dp), color = activeProfile.bubbleColor.copy(alpha = 0.75f), border = BorderStroke(1.dp, activeProfile.accentColor.copy(alpha = 0.45f))) {
+                                            Surface(shape = RoundedCornerShape(14.dp), color = firstProfile.bubbleColor.copy(alpha = 0.75f), border = BorderStroke(1.dp, firstProfile.accentColor.copy(alpha = 0.45f))) {
                                                 Row(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                    NeuralWaveIndicator(color = activeProfile.accentColor)
+                                                    NeuralWaveIndicator(color = firstProfile.accentColor)
                                                     Spacer(Modifier.width(10.dp))
-                                                    Text("${activeProfile.name} sedang menyusun respons...", style = MaterialTheme.typography.labelMedium, color = activeProfile.accentColor)
+                                                    Text("$typingNames sedang menyusun respons...", style = MaterialTheme.typography.labelMedium, color = firstProfile.accentColor)
                                                 }
                                             }
                                         }
@@ -1464,7 +1521,7 @@ fun WarRoomApp(
                                             modifier = Modifier.size(40.dp).clip(CircleShape).background(Color(0xFFEF4444)).clickable {
                                                 activeJob?.cancel()
                                                 isRunning = false
-                                                activeResponderIdx = -1
+                                                activeResponders.clear()
                                                 statusText = "Dihentikan oleh ${config.userName}"
                                                 persist(emptyList())
                                             }
