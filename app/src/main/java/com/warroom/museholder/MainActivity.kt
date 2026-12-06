@@ -61,7 +61,7 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 WarRoomApp(
                     sessions = sessions,
-                    onSendToMuse = { index, prompt -> sendToMuse(index, prompt) }
+                    onSendToMuse = { index, prompt, anchor -> sendToMuse(index, prompt, anchor) }
                 )
             }
         }
@@ -92,9 +92,9 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private suspend fun sendToMuse(index: Int, prompt: String): String {
+    private suspend fun sendToMuse(index: Int, prompt: String, anchor: String): String {
         val port = ports[index]
-            ?: return "[Muse ${index + 1} belum terhubung. Buka tab Muse ${index + 1} dulu sampai halaman chat tampil]"
+            ?: return "[Belum terhubung. Buka tab ini dulu sampai halaman chat tampil]"
 
         val deferred = CompletableDeferred<String>()
         pendingReplies[index] = deferred
@@ -102,25 +102,28 @@ class MainActivity : ComponentActivity() {
         val payload = JSONObject().apply {
             put("type", "send")
             put("text", prompt)
+            put("anchor", anchor)
         }
 
         withContext(Dispatchers.Main) {
             port.postMessage(payload)
         }
 
-        return withTimeoutOrNull(75_000L) { deferred.await() }
-            ?: "[Muse ${index + 1} tidak merespons dalam 75 detik]"
+        return withTimeoutOrNull(95_000L) { deferred.await() }
+            ?: "[Tidak merespons dalam 95 detik]"
     }
 }
 
 @Composable
 fun WarRoomApp(
     sessions: List<GeckoSession>,
-    onSendToMuse: suspend (Int, String) -> String
+    onSendToMuse: suspend (Int, String, String) -> String
 ) {
+    val museNames = listOf("Albedo", "Demiurge", "Sebastian")
+    val tabs = listOf("War Room", "Albedo", "Demiurge", "Sebastian")
+
     var selectedTab by remember { mutableIntStateOf(0) }
     var relayMuseIndex by remember { mutableIntStateOf(0) }
-    val tabs = listOf("War Room", "Muse 1", "Muse 2", "Muse 3")
     var commandInput by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("Siap menerima perintah") }
     var isRunning by remember { mutableStateOf(false) }
@@ -131,7 +134,6 @@ fun WarRoomApp(
     val targetIndex = if (selectedTab in 1..3) selectedTab - 1 else relayMuseIndex
     val targetSession = sessions[targetIndex]
 
-    // Hanya aktifkan 1 sesi Muse pada satu waktu agar HP tidak ngelag
     LaunchedEffect(targetIndex) {
         sessions.forEachIndexed { idx, s ->
             s.setActive(idx == targetIndex)
@@ -150,14 +152,13 @@ fun WarRoomApp(
                     Tab(
                         selected = selectedTab == index,
                         onClick = { selectedTab = index },
-                        text = { Text(title) }
+                        text = { Text(title, maxLines = 1) }
                     )
                 }
             }
         }
     ) { padding ->
         Box(modifier = Modifier.padding(padding).fillMaxSize()) {
-            // Hanya 1 GeckoView agar ringan dan keyboard tidak bentrok
             AndroidView(
                 factory = { ctx ->
                     GeckoView(ctx).apply {
@@ -180,7 +181,6 @@ fun WarRoomApp(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Layar War Room tampil di depan saat tab 0 dipilih
             if (selectedTab == 0) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -197,7 +197,12 @@ fun WarRoomApp(
                             items(chatFeed) { msg ->
                                 Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                                     Column(modifier = Modifier.padding(10.dp)) {
-                                        Text(msg.sender, style = MaterialTheme.typography.labelMedium)
+                                        Text(
+                                            msg.sender,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Spacer(Modifier.height(2.dp))
                                         Text(msg.text, style = MaterialTheme.typography.bodyMedium)
                                     }
                                 }
@@ -207,7 +212,7 @@ fun WarRoomApp(
                             OutlinedTextField(
                                 value = commandInput,
                                 onValueChange = { commandInput = it },
-                                placeholder = { Text("Kirim perintah ke 3 Muse...") },
+                                placeholder = { Text("Kirim perintah ke War Room...") },
                                 enabled = !isRunning,
                                 modifier = Modifier.weight(1f)
                             )
@@ -233,25 +238,34 @@ fun WarRoomApp(
                                         chatFeed.add(ChatItem("Commander", order))
                                         isRunning = true
                                         activeJob = scope.launch {
-                                            var lastSpeaker = "Commander"
-                                            var lastMessage = order
                                             val rounds = 2
-
                                             for (round in 1..rounds) {
                                                 for (i in 0..2) {
+                                                    val name = museNames[i]
                                                     relayMuseIndex = i
-                                                    statusText = "Ronde $round: Menunggu Muse ${i + 1} menjawab..."
-                                                    delay(800)
-                                                    val prompt = "[War Room Ronde $round] $lastSpeaker berkata: \"$lastMessage\". Berikan tanggapan singkatmu."
-                                                    val reply = onSendToMuse(i, prompt)
-                                                    chatFeed.add(ChatItem("Muse ${i + 1}", reply))
-                                                    lastSpeaker = "Muse ${i + 1}"
-                                                    lastMessage = reply
+                                                    statusText = "Ronde $round: Menunggu $name menjawab..."
+                                                    delay(900)
+
+                                                    // Ambil 6 pesan terakhir agar mereka membaca seluruh konteks grup
+                                                    val recentHistory = chatFeed.takeLast(6)
+                                                        .joinToString("\n") { "${it.sender}: ${it.text}" }
+
+                                                    val anchor = "Balas langsung sebagai $name:"
+                                                    val prompt = buildString {
+                                                        appendLine("[Ruang Obrolan Grup War Room]")
+                                                        appendLine(recentHistory)
+                                                        appendLine("---")
+                                                        appendLine("Baca percakapan grup di atas. Tanggapi Commander atau rekanmu secara natural dan singkat.")
+                                                        append(anchor)
+                                                    }
+
+                                                    val reply = onSendToMuse(i, prompt, anchor)
+                                                    chatFeed.add(ChatItem(name, reply))
                                                     delay(1500)
                                                 }
                                             }
                                             isRunning = false
-                                            statusText = "Diskusi selesai (2 ronde)"
+                                            statusText = "Diskusi selesai ($rounds ronde)"
                                         }
                                     }
                                 }) {
