@@ -30,6 +30,52 @@ function setInputText(el, text) {
   }
 }
 
+function base64ToFile(base64, filename, mimeType) {
+  const byteChars = atob(base64);
+  const byteNums = new Array(byteChars.length);
+  for (let i = 0; i < byteChars.length; i++) {
+    byteNums[i] = byteChars.charCodeAt(i);
+  }
+  const byteArray = new Uint8Array(byteNums);
+  return new File([byteArray], filename, { type: mimeType || 'application/octet-stream' });
+}
+
+function attachFilesToPage(attachments, inputEl) {
+  if (!attachments || attachments.length === 0) return false;
+
+  try {
+    const dt = new DataTransfer();
+    for (const att of attachments) {
+      if (!att.dataBase64) continue;
+      const file = base64ToFile(att.dataBase64, att.name || 'file', att.mimeType);
+      dt.items.add(file);
+    }
+    if (dt.files.length === 0) return false;
+
+    // 1. Cari input[type="file"] di halaman
+    const fileInputs = [...document.querySelectorAll('input[type="file"]')];
+    if (fileInputs.length > 0) {
+      const targetInput = fileInputs[fileInputs.length - 1];
+      targetInput.files = dt.files;
+      targetInput.dispatchEvent(new Event('input', { bubbles: true }));
+      targetInput.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
+
+    // 2. Fallback: simulasi drag & drop ke area chat
+    const dropTarget = inputEl?.closest('form') || inputEl?.parentElement || document.body;
+    const dropEvent = new DragEvent('drop', {
+      bubbles: true,
+      cancelable: true,
+      dataTransfer: dt
+    });
+    dropTarget.dispatchEvent(dropEvent);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function triggerSend(el) {
   el.dispatchEvent(new KeyboardEvent('keydown', {
     key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true
@@ -160,7 +206,6 @@ function findMuseAvatarElement(museName) {
     const br = parseFloat(style.borderRadius || '0');
     if (style.borderRadius?.includes('%') || br >= 12) score += 3;
 
-    // Prioritaskan avatar di area atas/header atau area chat utama
     if (rect.top >= 0 && rect.top <= window.innerHeight) score += 2;
 
     if (score > bestScore) {
@@ -319,7 +364,6 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap, museName) {
   }, 500);
 }
 
-// Otomatis ambil foto profil begitu halaman Muse selesai dimuat
 setTimeout(() => syncMuseAvatar(''), 3000);
 setTimeout(() => syncMuseAvatar(''), 7000);
 
@@ -337,13 +381,19 @@ port.onMessage.addListener((msg) => {
       });
       return;
     }
+
     const beforeText = (document.body.innerText || '').trim();
     const beforeSnap = snapshotMedia();
     const anchor = msg.anchor || '';
+    const outgoingAtts = Array.isArray(msg.attachments) ? msg.attachments : [];
+
+    const hasAttached = attachFilesToPage(outgoingAtts, input);
+    const sendDelay = hasAttached ? 1500 : 120;
+
     setInputText(input, msg.text);
     setTimeout(() => {
       triggerSend(input);
       waitForReply(beforeText, msg.text, anchor, beforeSnap, museName);
-    }, 120);
+    }, sendDelay);
   }
 });
