@@ -42,7 +42,7 @@ function triggerSend(el) {
       const sendBtn = buttons.reverse().find(b => !b.disabled);
       if (sendBtn) sendBtn.click();
     }
-  }, 400);
+  }, 250);
 }
 
 function cleanReplyText(raw) {
@@ -126,7 +126,6 @@ async function collectNewAttachments(beforeSnap) {
   const attachments = [];
   const fileExtRegex = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|mp4|mp3|wav|png|jpe?g|webp|gif)(\?|$)/i;
 
-  // 1. Cari gambar baru (abaikan ikon/avatar kecil < 90px)
   const newImgs = [...document.querySelectorAll('img')].filter(el => {
     const src = el.currentSrc || el.src;
     if (!src || beforeSnap.imgs.has(src)) return false;
@@ -153,7 +152,6 @@ async function collectNewAttachments(beforeSnap) {
     });
   }
 
-  // 2. Cari file atau tautan unduhan baru
   const newLinks = [...document.querySelectorAll('a[href]')].filter(el => {
     const href = el.href;
     if (!href || beforeSnap.links.has(href)) return false;
@@ -196,7 +194,7 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
 
   const timer = setInterval(async () => {
     if (finishing) return;
-    elapsed += 1500;
+    elapsed += 800;
     const currentText = (document.body.innerText || '').trim();
 
     if (isPageBusy(currentText)) {
@@ -247,7 +245,7 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
         attachments
       });
     }
-  }, 1500);
+  }, 800);
 }
 
 port.onMessage.addListener((msg) => {
@@ -268,6 +266,6 @@ port.onMessage.addListener((msg) => {
     setTimeout(() => {
       triggerSend(input);
       waitForReply(beforeText, msg.text, anchor, beforeSnap);
-    }, 350);
+    }, 150);
   }
 });
