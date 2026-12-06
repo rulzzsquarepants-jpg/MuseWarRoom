@@ -81,7 +81,7 @@ private const val CONFIG_URL = "https://raw.githubusercontent.com/$GITHUB_REPO/m
 private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
 private const val STATE_FILE_NAME = "warroom_state.json"
 private const val CONFIG_CACHE_FILE = "warroom_config_cache.json"
-private const val MAX_UPLOAD_BYTES = 12 * 1024 * 1024 // 12 MB batas aman jembatan browser
+private const val MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 
 // Palet Neural Obsidian
 private val VoidBg = Color(0xFF07090F)
@@ -89,6 +89,7 @@ private val GlassSurface = Color(0xFF101522)
 private val GlassBorder = Color(0xFF232C42)
 private val UserAccent = Color(0xFF38BDF8)
 private val UserBubble = Color(0xFF0E223A)
+private val BountyAccent = Color(0xFFF43F5E)
 
 data class AttachmentItem(
     val type: String,
@@ -101,6 +102,12 @@ data class AttachmentItem(
 data class MuseReply(
     val text: String,
     val attachments: List<AttachmentItem> = emptyList()
+)
+
+data class BountyScraped(
+    val title: String,
+    val url: String,
+    val text: String
 )
 
 data class ChatItem(
@@ -557,8 +564,15 @@ private fun resolveReplyQueue(text: String, profiles: List<MuseProfile>): Pair<L
 class MainActivity : ComponentActivity() {
     private lateinit var runtime: GeckoRuntime
     private val sessions = mutableListOf<GeckoSession>()
+    private lateinit var bountySession: GeckoSession
+
     private val ports = arrayOfNulls<WebExtension.Port>(3)
+    private var bountyPort: WebExtension.Port? = null
+
     private val pendingReplies = arrayOfNulls<CompletableDeferred<MuseReply>>(3)
+    private var pendingScrape: CompletableDeferred<BountyScraped>? = null
+    private var pendingFill: CompletableDeferred<Pair<Boolean, String>>? = null
+
     private val avatarVersions = mutableStateListOf(0L, 0L, 0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -577,6 +591,14 @@ class MainActivity : ComponentActivity() {
             sessions.add(session)
         }
 
+        val bountySettings = GeckoSessionSettings.Builder()
+            .contextId("container_bounty")
+            .build()
+        bountySession = GeckoSession(bountySettings).apply {
+            open(runtime)
+            loadUri("https://make.fun")
+        }
+
         runtime.webExtensionController
             .ensureBuiltIn("resource://android/assets/muse_bridge/", "muse-bridge@warroom.app")
             .accept(
@@ -585,6 +607,7 @@ class MainActivity : ComponentActivity() {
                         sessions.forEachIndexed { index, session ->
                             attachBridge(session, extension, index)
                         }
+                        attachBountyBridge(bountySession, extension)
                     }
                 },
                 { /* ignore */ }
@@ -600,10 +623,13 @@ class MainActivity : ComponentActivity() {
             ) {
                 WarRoomApp(
                     sessions = sessions,
+                    bountySession = bountySession,
                     avatarVersions = avatarVersions,
                     onSendToMuse = { index, prompt, anchor, museName, attachments ->
                         sendToMuse(index, prompt, anchor, museName, attachments)
-                    }
+                    },
+                    onScrapeBounty = { scrapeBounty() },
+                    onFillBounty = { answer -> fillBounty(answer) }
                 )
             }
         }
@@ -692,6 +718,80 @@ class MainActivity : ComponentActivity() {
             },
             "muse_bridge"
         )
+    }
+
+    private fun attachBountyBridge(session: GeckoSession, extension: WebExtension) {
+        session.webExtensionController.setMessageDelegate(
+            extension,
+            object : WebExtension.MessageDelegate {
+                override fun onConnect(port: WebExtension.Port) {
+                    bountyPort = port
+                    port.setDelegate(object : WebExtension.PortDelegate {
+                        override fun onPortMessage(message: Any, port: WebExtension.Port) {
+                            val json = message as? JSONObject ?: return
+                            when (json.optString("type")) {
+                                "bounty_scraped" -> {
+                                    pendingScrape?.complete(
+                                        BountyScraped(
+                                            title = json.optString("title", "Bounty make.fun"),
+                                            url = json.optString("url", ""),
+                                            text = json.optString("text", "")
+                                        )
+                                    )
+                                }
+                                "bounty_filled" -> {
+                                    pendingFill?.complete(
+                                        json.optBoolean("success", false) to
+                                            json.optString("message", "")
+                                    )
+                                }
+                            }
+                        }
+
+                        override fun onDisconnect(port: WebExtension.Port) {
+                            if (bountyPort == port) bountyPort = null
+                        }
+                    })
+                }
+            },
+            "muse_bridge"
+        )
+    }
+
+    private suspend fun scrapeBounty(): BountyScraped? {
+        var waited = 0
+        while (bountyPort == null && waited < 6_000) {
+            delay(250)
+            waited += 250
+        }
+        val port = bountyPort ?: return null
+        val deferred = CompletableDeferred<BountyScraped>()
+        pendingScrape = deferred
+        withContext(Dispatchers.Main) {
+            port.postMessage(JSONObject().put("type", "scrape_bounty"))
+        }
+        return withTimeoutOrNull(6_000L) { deferred.await() }
+    }
+
+    private suspend fun fillBounty(answer: String): Pair<Boolean, String> {
+        var waited = 0
+        while (bountyPort == null && waited < 6_000) {
+            delay(250)
+            waited += 250
+        }
+        val port = bountyPort ?: return false to "Halaman make.fun belum siap. Jawaban sudah disalin ke clipboard."
+        val deferred = CompletableDeferred<Pair<Boolean, String>>()
+        pendingFill = deferred
+        withContext(Dispatchers.Main) {
+            port.postMessage(
+                JSONObject().apply {
+                    put("type", "fill_bounty")
+                    put("text", answer)
+                }
+            )
+        }
+        return withTimeoutOrNull(6_000L) { deferred.await() }
+            ?: (false to "Waktu tempel habis. Jawaban sudah disalin ke clipboard.")
     }
 
     private suspend fun sendToMuse(
@@ -1013,8 +1113,11 @@ private fun NeuralEmptyCore(
 @Composable
 fun WarRoomApp(
     sessions: List<GeckoSession>,
+    bountySession: GeckoSession,
     avatarVersions: List<Long>,
-    onSendToMuse: suspend (Int, String, String, String, List<AttachmentItem>) -> MuseReply
+    onSendToMuse: suspend (Int, String, String, String, List<AttachmentItem>) -> MuseReply,
+    onScrapeBounty: suspend () -> BountyScraped?,
+    onFillBounty: suspend (String) -> Pair<Boolean, String>
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -1022,7 +1125,8 @@ fun WarRoomApp(
     var config by remember { mutableStateOf(loadCachedConfig(context)) }
     val profiles = config.profiles
 
-    val tabs = listOf("Room") + profiles.map { it.name }
+    // Tab: 0 = Room, 1..3 = Muse, 4 = Bounty (make.fun)
+    val tabs = listOf("Room") + profiles.map { it.name } + listOf("Bounty")
     var selectedTab by remember { mutableIntStateOf(0) }
     var relayMuseIndex by remember { mutableIntStateOf(0) }
     var activeResponderIdx by remember { mutableIntStateOf(-1) }
@@ -1034,6 +1138,7 @@ fun WarRoomApp(
             else "Neural Link Aktif • 3 Node Siap"
         )
     }
+    var bountyBanner by remember { mutableStateOf("") }
     var isRunning by remember { mutableStateOf(initialState.pendingQueue.isNotEmpty()) }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var isUpdatingApp by remember { mutableStateOf(false) }
@@ -1048,7 +1153,6 @@ fun WarRoomApp(
     var activeJob by remember { mutableStateOf<Job?>(null) }
     val clipboardManager = LocalClipboardManager.current
 
-    // Pemilih Foto, Video, atau File dari HP
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -1065,18 +1169,28 @@ fun WarRoomApp(
         }
     }
 
-    val targetIndex = if (selectedTab in 1..3) selectedTab - 1 else relayMuseIndex
-    val targetSession = sessions[targetIndex]
+    val targetMuseIndex = if (selectedTab in 1..3) selectedTab - 1 else relayMuseIndex
+    val targetSession = if (selectedTab == 4) bountySession else sessions[targetMuseIndex]
 
     val ambientColor = when {
         isRunning && activeResponderIdx in 0..2 -> profiles[activeResponderIdx].accentColor
         selectedTab in 1..3 -> profiles[selectedTab - 1].accentColor
+        selectedTab == 4 -> BountyAccent
         else -> Color(0xFF7C3AED)
     }
 
-    LaunchedEffect(targetIndex) {
+    LaunchedEffect(selectedTab, targetMuseIndex) {
+        val showBounty = selectedTab == 4
+        bountySession.setActive(showBounty)
         sessions.forEachIndexed { idx, s ->
-            s.setActive(idx == targetIndex)
+            s.setActive(!showBounty && idx == targetMuseIndex)
+        }
+    }
+
+    LaunchedEffect(bountyBanner) {
+        if (bountyBanner.isNotBlank()) {
+            delay(5000)
+            bountyBanner = ""
         }
     }
 
@@ -1205,6 +1319,40 @@ fun WarRoomApp(
         runReplyQueue(queue = queue, isTaggedCall = isTagged, outgoingAttachments = atts)
     }
 
+    fun launchBountyInRoom() {
+        if (isRunning) {
+            bountyBanner = "Room sedang sibuk memproses. Tunggu selesai dulu."
+            return
+        }
+        scope.launch {
+            bountyBanner = "Menyedot soal bounty dari halaman..."
+            val scraped = onScrapeBounty()
+            if (scraped == null || scraped.text.isBlank()) {
+                bountyBanner = "Gagal membaca halaman. Pastikan halaman bounty sudah terbuka penuh."
+                return@launch
+            }
+            val p0 = profiles[0].name
+            val p1 = profiles[1].name
+            val p2 = profiles[2].name
+            val missionPrompt = buildString {
+                appendLine("[MISI BOUNTY MAKE.FUN]")
+                appendLine("Judul: ${scraped.title}")
+                appendLine("Tautan: ${scraped.url}")
+                appendLine()
+                appendLine("Detail halaman bounty:")
+                appendLine(scraped.text.take(1800))
+                appendLine()
+                appendLine("TUGAS TIM:")
+                appendLine("- $p0: Buat draf jawaban terbaik yang tajam, orisinal, dan sesuai syarat bounty (perhatikan bahasa yang diminta bounty).")
+                appendLine("- $p1: Kritik kelemahan draf $p0 dan ajukan versi lebih mematikan untuk mengalahkan peserta lain.")
+                append("- $p2: Gabungkan yang terbaik lalu keluarkan HANYA 1 JAWABAN FINAL bersih tanpa basa-basi agar bisa langsung ditempel ke kotak Submit make.fun.")
+            }
+            bountyBanner = ""
+            selectedTab = 0
+            sendOrder(missionPrompt)
+        }
+    }
+
     LaunchedEffect(Unit) {
         triggerSync(manual = false)
         if (initialState.pendingQueue.isNotEmpty() && chatFeed.isNotEmpty()) {
@@ -1222,30 +1370,34 @@ fun WarRoomApp(
             .imePadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Bilah Navigasi Kapsul Kaca
+            // Bilah Navigasi Kapsul Kaca (5 Tab: Room, 3 Muse, Bounty)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = GlassSurface.copy(alpha = 0.92f),
                 border = BorderStroke(1.dp, GlassBorder),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     tabs.forEachIndexed { index, title ->
                         val isSelected = selectedTab == index
-                        val tabAccent = if (index == 0) UserAccent else profiles[index - 1].accentColor
-                        val isThisThinking = isRunning && activeResponderIdx == index - 1
+                        val tabAccent = when (index) {
+                            0 -> UserAccent
+                            4 -> BountyAccent
+                            else -> profiles[index - 1].accentColor
+                        }
+                        val isThisThinking = isRunning && index in 1..3 && activeResponderIdx == index - 1
 
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1f)
                                 .height(36.dp)
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(13.dp))
                                 .background(
                                     if (isSelected) tabAccent.copy(alpha = 0.18f)
                                     else Color.Transparent
@@ -1253,7 +1405,7 @@ fun WarRoomApp(
                                 .border(
                                     width = 1.dp,
                                     color = if (isSelected) tabAccent.copy(alpha = 0.65f) else Color.Transparent,
-                                    shape = RoundedCornerShape(14.dp)
+                                    shape = RoundedCornerShape(13.dp)
                                 )
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1263,19 +1415,19 @@ fun WarRoomApp(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center,
-                                modifier = Modifier.padding(horizontal = 4.dp)
+                                modifier = Modifier.padding(horizontal = 2.dp)
                             ) {
-                                if (index > 0) {
+                                if (index in 1..4) {
                                     Box(
                                         modifier = Modifier
-                                            .size(if (isThisThinking) 7.dp else 5.dp)
+                                            .size(if (isThisThinking) 6.dp else 5.dp)
                                             .clip(CircleShape)
                                             .background(
                                                 if (isThisThinking) tabAccent
-                                                else tabAccent.copy(alpha = if (isSelected) 0.9f else 0.45f)
+                                                else tabAccent.copy(alpha = if (isSelected) 0.95f else 0.5f)
                                             )
                                     )
-                                    Spacer(Modifier.width(5.dp))
+                                    Spacer(Modifier.width(4.dp))
                                 }
                                 Text(
                                     text = title,
@@ -1283,7 +1435,7 @@ fun WarRoomApp(
                                     overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.labelMedium.copy(
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 12.sp
+                                        fontSize = 11.sp
                                     ),
                                     color = if (isSelected) Color.White else Color(0xFF94A3B8)
                                 )
@@ -1317,6 +1469,94 @@ fun WarRoomApp(
                     modifier = Modifier.fillMaxSize()
                 )
 
+                // Overlay Khusus Tab Bounty (make.fun)
+                if (selectedTab == 4) {
+                    if (bountyBanner.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = GlassSurface.copy(alpha = 0.95f),
+                            border = BorderStroke(1.dp, BountyAccent.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = bountyBanner,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 12.dp, bottom = 14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = GlassSurface.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    bountySession.goBack()
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("←", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = GlassSurface.copy(alpha = 0.94f),
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    bountySession.loadUri("https://make.fun")
+                                }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text("⌂", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(22.dp),
+                            color = BountyAccent,
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(22.dp))
+                                .clickable {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    launchBountyInRoom()
+                                }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            ) {
+                                Text(
+                                    text = "⚡ Garap di Room",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Tampilan Tab Room
                 if (selectedTab == 0) {
                     Box(modifier = Modifier.fillMaxSize()) {
                         NeuralAmbientBackground(activeColor = ambientColor, isThinking = isRunning)
@@ -1505,7 +1745,6 @@ fun WarRoomApp(
                                                 verticalAlignment = Alignment.Top
                                             ) {
                                                 if (isUser) {
-                                                    // Kartu Pesan Tuan (User)
                                                     Surface(
                                                         modifier = Modifier.fillMaxWidth(0.84f),
                                                         shape = RoundedCornerShape(
@@ -1584,7 +1823,6 @@ fun WarRoomApp(
                                                         }
                                                     }
                                                 } else {
-                                                    // Foto Profil Muse + Kartu Pesan AI
                                                     MuseAvatar(
                                                         museIndex = profileIndex,
                                                         name = msg.sender,
@@ -1629,26 +1867,58 @@ fun WarRoomApp(
                                                                             fontWeight = FontWeight.Bold,
                                                                             letterSpacing = 0.4.sp
                                                                         ),
-                                                                        color = accentColor
+                                                                        color = accentColor,
+                                                                        maxLines = 1,
+                                                                        overflow = TextOverflow.Ellipsis,
+                                                                        modifier = Modifier.weight(1f)
                                                                     )
 
-                                                                    Surface(
-                                                                        shape = RoundedCornerShape(8.dp),
-                                                                        color = accentColor.copy(alpha = 0.12f),
-                                                                        modifier = Modifier
-                                                                            .clip(RoundedCornerShape(8.dp))
-                                                                            .clickable {
-                                                                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                                                clipboardManager.setText(AnnotatedString(msg.text))
-                                                                                statusText = "Pesan ${msg.sender} disalin"
-                                                                            }
-                                                                    ) {
-                                                                        Text(
-                                                                            text = "Salin",
-                                                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                                                            color = accentColor,
-                                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                                                        )
+                                                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                                        Surface(
+                                                                            shape = RoundedCornerShape(8.dp),
+                                                                            color = BountyAccent.copy(alpha = 0.16f),
+                                                                            modifier = Modifier
+                                                                                .clip(RoundedCornerShape(8.dp))
+                                                                                .clickable {
+                                                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                                    clipboardManager.setText(AnnotatedString(msg.text))
+                                                                                    selectedTab = 4
+                                                                                    scope.launch {
+                                                                                        delay(250)
+                                                                                        val (_, info) = onFillBounty(msg.text)
+                                                                                        bountyBanner = info
+                                                                                    }
+                                                                                }
+                                                                        ) {
+                                                                            Text(
+                                                                                text = "→ Bounty",
+                                                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                                                    fontSize = 10.sp,
+                                                                                    fontWeight = FontWeight.Bold
+                                                                                ),
+                                                                                color = BountyAccent,
+                                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                                            )
+                                                                        }
+
+                                                                        Surface(
+                                                                            shape = RoundedCornerShape(8.dp),
+                                                                            color = accentColor.copy(alpha = 0.12f),
+                                                                            modifier = Modifier
+                                                                                .clip(RoundedCornerShape(8.dp))
+                                                                                .clickable {
+                                                                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                                                    clipboardManager.setText(AnnotatedString(msg.text))
+                                                                                    statusText = "Pesan ${msg.sender} disalin"
+                                                                                }
+                                                                        ) {
+                                                                            Text(
+                                                                                text = "Salin",
+                                                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                                                color = accentColor,
+                                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                                            )
+                                                                        }
                                                                     }
                                                                 }
 
@@ -1743,7 +2013,6 @@ fun WarRoomApp(
                                             }
                                         }
 
-                                        // Kartu Animasi AI Sedang Berpikir
                                         if (isRunning && activeResponderIdx in 0..2) {
                                             item {
                                                 val activeProfile = profiles[activeResponderIdx]
@@ -1781,7 +2050,7 @@ fun WarRoomApp(
                                 }
                             }
 
-                            // Pratinjau Lampiran yang Dipilih (sebelum dikirim)
+                            // Pratinjau Lampiran Sebelum Dikirim
                             if (pendingAttachments.isNotEmpty()) {
                                 Row(
                                     modifier = Modifier
@@ -1900,7 +2169,6 @@ fun WarRoomApp(
                                         .padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    // Tombol "+" untuk kirim Foto, Video, atau File
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
