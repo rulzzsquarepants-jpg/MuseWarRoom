@@ -1,4 +1,5 @@
 const port = browser.runtime.connectNative("muse_bridge");
+const isMakeFun = window.location.hostname.includes('make.fun');
 let lastSentAvatarSrc = '';
 
 function findChatInput() {
@@ -9,6 +10,8 @@ function findChatInput() {
   ];
   return candidates.find(el => {
     const rect = el.getBoundingClientRect();
+    const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+    if (ph.includes('search') || ph.includes('cari')) return false;
     return rect.width > 50 && rect.height > 15 && !el.disabled;
   });
 }
@@ -52,7 +55,6 @@ function attachFilesToPage(attachments, inputEl) {
     }
     if (dt.files.length === 0) return false;
 
-    // 1. Cari input[type="file"] di halaman
     const fileInputs = [...document.querySelectorAll('input[type="file"]')];
     if (fileInputs.length > 0) {
       const targetInput = fileInputs[fileInputs.length - 1];
@@ -62,7 +64,6 @@ function attachFilesToPage(attachments, inputEl) {
       return true;
     }
 
-    // 2. Fallback: simulasi drag & drop ke area chat
     const dropTarget = inputEl?.closest('form') || inputEl?.parentElement || document.body;
     const dropEvent = new DragEvent('drop', {
       bubbles: true,
@@ -218,6 +219,7 @@ function findMuseAvatarElement(museName) {
 }
 
 async function syncMuseAvatar(museName) {
+  if (isMakeFun) return;
   const imgEl = findMuseAvatarElement(museName);
   if (!imgEl) return;
   const src = imgEl.currentSrc || imgEl.src;
@@ -364,11 +366,84 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap, museName) {
   }, 500);
 }
 
-setTimeout(() => syncMuseAvatar(''), 3000);
-setTimeout(() => syncMuseAvatar(''), 7000);
+function scrapeBountyPage() {
+  const h1 = document.querySelector('h1');
+  const title = (h1?.innerText || document.title || 'Bounty make.fun').trim();
+  const mainEl = document.querySelector('main') || document.body;
+  const rawText = (mainEl?.innerText || '').replace(/\n{3,}/g, '\n\n').trim();
+  return {
+    title,
+    url: window.location.href,
+    text: rawText.slice(0, 2600)
+  };
+}
+
+function fillBountySubmission(answerText) {
+  const fillNow = () => {
+    const input = findChatInput();
+    if (input) {
+      input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setInputText(input, answerText);
+      port.postMessage({
+        type: 'bounty_filled',
+        success: true,
+        message: 'Jawaban ditempel ke kotak submit! Silakan cek lalu tekan Submit.'
+      });
+      return true;
+    }
+    return false;
+  };
+
+  if (fillNow()) return;
+
+  // Jika form belum terbuka, coba klik tombol "Submit an entry" dulu
+  const buttons = [...document.querySelectorAll('button, a')];
+  const openBtn = buttons.find(b => /submit an entry|enter bounty|submit entry/i.test(b.innerText || ''));
+  if (openBtn) {
+    openBtn.click();
+    setTimeout(() => {
+      if (!fillNow()) {
+        port.postMessage({
+          type: 'bounty_filled',
+          success: false,
+          message: 'Kotak submit belum tampil. Jawaban sudah disalin—tempel manual ya.'
+        });
+      }
+    }, 800);
+  } else {
+    port.postMessage({
+      type: 'bounty_filled',
+      success: false,
+      message: 'Buka dulu halaman Submit entry. Jawaban sudah disalin ke clipboard.'
+    });
+  }
+}
+
+if (!isMakeFun) {
+  setTimeout(() => syncMuseAvatar(''), 3000);
+  setTimeout(() => syncMuseAvatar(''), 7000);
+}
 
 port.onMessage.addListener((msg) => {
-  if (msg && msg.type === 'send') {
+  if (!msg) return;
+
+  if (msg.type === 'scrape_bounty') {
+    const data = scrapeBountyPage();
+    port.postMessage({
+      type: 'bounty_scraped',
+      title: data.title,
+      url: data.url,
+      text: data.text
+    });
+    return;
+  }
+
+  if (msg.type === 'fill_bounty') {
+    fillBountySubmission(msg.text || '');
+    return;
+  }
+
+  if (msg.type === 'send') {
     const museName = msg.museName || '';
     syncMuseAvatar(museName);
 
