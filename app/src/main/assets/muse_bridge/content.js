@@ -45,34 +45,80 @@ function triggerSend(el) {
   }, 400);
 }
 
-function waitForReply(beforeText, sentPrompt) {
-  let lastText = '';
+function cleanReplyText(raw) {
+  let text = raw || '';
+
+  // Potong teks UI bagian bawah mulai dari "Kirim pesan" atau "Send message"
+  const footerMatch = text.search(/\n?\s*(Kirim pesan|Send a message|Send message)/i);
+  if (footerMatch !== -1) {
+    text = text.slice(0, footerMatch);
+  }
+
+  // Buang label status/UI yang sering nyangkut
+  text = text
+    .replace(/^\s*Anda:\s*/gim, '')
+    .replace(/\bsedang bekerja\b/gi, '')
+    .replace(/\bworking\.\.\.\b/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return text;
+}
+
+function isPageBusy(fullText) {
+  const tail = fullText.slice(-250).toLowerCase();
+  return (
+    tail.includes('sedang bekerja') ||
+    tail.includes('sedang mengetik') ||
+    tail.includes('thinking') ||
+    tail.includes('generating')
+  );
+}
+
+function waitForReply(beforeText, sentPrompt, anchor) {
+  let lastClean = '';
   let stableCount = 0;
   let elapsed = 0;
 
   const timer = setInterval(() => {
     elapsed += 1500;
     const currentText = (document.body.innerText || '').trim();
-    const diff = currentText.length > beforeText.length
-      ? currentText.slice(beforeText.length).trim()
-      : '';
 
-    const cleaned = diff.replace(sentPrompt, '').trim();
+    // Kalau Muse masih "sedang bekerja", terus tunggu jangan disalin dulu
+    if (isPageBusy(currentText)) {
+      stableCount = 0;
+      if (elapsed >= 90000) {
+        clearInterval(timer);
+        port.postMessage({ type: 'reply', text: lastClean || '[Waktu tunggu habis]' });
+      }
+      return;
+    }
 
-    if (cleaned.length > 5) {
-      if (cleaned === lastText) {
+    // Ambil teks persis SETELAH baris terakhir prompt kita
+    let afterPrompt = '';
+    const anchorIdx = anchor ? currentText.lastIndexOf(anchor) : -1;
+    if (anchorIdx !== -1) {
+      afterPrompt = currentText.slice(anchorIdx + anchor.length);
+    } else if (currentText.length > beforeText.length) {
+      afterPrompt = currentText.slice(beforeText.length).replace(sentPrompt, '');
+    }
+
+    const cleaned = cleanReplyText(afterPrompt);
+
+    if (cleaned.length >= 2) {
+      if (cleaned === lastClean) {
         stableCount++;
       } else {
-        lastText = cleaned;
+        lastClean = cleaned;
         stableCount = 0;
       }
     }
 
-    if (stableCount >= 3 || elapsed >= 60000) {
+    if (stableCount >= 2 || elapsed >= 90000) {
       clearInterval(timer);
       port.postMessage({
         type: 'reply',
-        text: lastText || '[Belum ada balasan terbaca dari halaman ini]'
+        text: lastClean || '[Belum ada balasan terbaca]'
       });
     }
   }, 1500);
@@ -84,15 +130,16 @@ port.onMessage.addListener((msg) => {
     if (!input) {
       port.postMessage({
         type: 'reply',
-        text: '[Kotak chat tidak ditemukan. Pastikan tab Muse ini sudah membuka ruang obrolan]'
+        text: '[Kotak chat tidak ditemukan. Buka tab Muse ini dulu]'
       });
       return;
     }
     const beforeText = (document.body.innerText || '').trim();
+    const anchor = msg.anchor || '';
     setInputText(input, msg.text);
     setTimeout(() => {
       triggerSend(input);
-      waitForReply(beforeText, msg.text);
-    }, 300);
+      waitForReply(beforeText, msg.text, anchor);
+    }, 350);
   }
 });
