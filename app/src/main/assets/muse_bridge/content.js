@@ -81,55 +81,12 @@ function setInputText(el, text) {
   }
 }
 
-function base64ToFile(base64, filename, mimeType) {
-  const byteChars = atob(base64);
-  const byteNums = new Array(byteChars.length);
-  for (let i = 0; i < byteChars.length; i++) {
-    byteNums[i] = byteChars.charCodeAt(i);
-  }
-  const byteArray = new Uint8Array(byteNums);
-  return new File([byteArray], filename, { type: mimeType || 'application/octet-stream' });
-}
-
-function attachFilesToPage(attachments, inputEl) {
-  if (!attachments || attachments.length === 0) return false;
-  try {
-    const dt = new DataTransfer();
-    for (const att of attachments) {
-      if (!att.dataBase64) continue;
-      const file = base64ToFile(att.dataBase64, att.name || 'file', att.mimeType);
-      dt.items.add(file);
-    }
-    if (dt.files.length === 0) return false;
-
-    const fileInputs = [...document.querySelectorAll('input[type="file"]')];
-    if (fileInputs.length > 0) {
-      const targetInput = fileInputs[fileInputs.length - 1];
-      targetInput.files = dt.files;
-      targetInput.dispatchEvent(new Event('input', { bubbles: true }));
-      targetInput.dispatchEvent(new Event('change', { bubbles: true }));
-      return true;
-    }
-
-    const dropTarget = inputEl?.closest('form') || inputEl?.parentElement || document.body;
-    const dropEvent = new DragEvent('drop', {
-      bubbles: true,
-      cancelable: true,
-      dataTransfer: dt
-    });
-    dropTarget.dispatchEvent(dropEvent);
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
 function clickSendButtonNear(el) {
   const container = el.closest('form') || el.parentElement?.parentElement?.parentElement || document.body;
   const buttons = [...container.querySelectorAll('button:not([disabled])')];
   const sendBtn = buttons.reverse().find(b => {
     const label = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${b.innerText || ''}`.toLowerCase();
-    if (/(attach|upload|plus|add|mic|voice|record|call|menu)/i.test(label)) return false;
+    if (/(attach|upload|plus|add|mic|voice|record|call|menu|close|cancel)/i.test(label)) return false;
     return true;
   });
   if (sendBtn) {
@@ -159,66 +116,10 @@ function triggerSend(el) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
       clickSendButtonNear(el);
     }
-  }, 650);
+  }, 600);
 }
 
-function cleanReplyText(raw) {
-  let text = raw || '';
-
-  const footerMatch = text.search(/\n?\s*(Kirim pesan|Send a message|Send message)/i);
-  if (footerMatch !== -1) {
-    text = text.slice(0, footerMatch);
-  }
-
-  text = text
-    .replace(/^\s*Anda:\s*/gim, '')
-    .replace(/^\s*\.{3}\s*$/gm, '')
-    .replace(/\bmasih mengirim\b/gi, '')
-    .replace(/\bmengirim\.\.\.\b/gi, '')
-    .replace(/\bsedang bekerja\b/gi, '')
-    .replace(/\bsedang mengetik\b/gi, '')
-    .replace(/\bsedang memproses\b/gi, '')
-    .replace(/\bworking\.\.\.\b/gi, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-
-  return text;
-}
-
-function isPageBusy(fullText) {
-  const tail = fullText.slice(-400).toLowerCase();
-  return (
-    tail.includes('masih mengirim') ||
-    tail.includes('mengirim...') ||
-    tail.includes('sedang bekerja') ||
-    tail.includes('sedang mengetik') ||
-    tail.includes('sedang memproses') ||
-    tail.includes('sedang mencari') ||
-    tail.includes('sedang menjalankan') ||
-    tail.includes('sending') ||
-    tail.includes('thinking') ||
-    tail.includes('generating') ||
-    tail.includes('searching') ||
-    tail.includes('running') ||
-    tail.includes('loading')
-  );
-}
-
-function snapshotMedia() {
-  const imgs = new Set(
-    [...document.querySelectorAll('img')]
-      .map(el => el.currentSrc || el.src)
-      .filter(Boolean)
-  );
-  const links = new Set(
-    [...document.querySelectorAll('a[href]')]
-      .map(el => el.href)
-      .filter(Boolean)
-  );
-  return { imgs, links };
-}
-
-async function fetchAsBase64(url, maxBytes = 4 * 1024 * 1024) {
+async function fetchAsBase64(url, maxBytes = 2 * 1024 * 1024) {
   try {
     const resp = await fetch(url);
     if (!resp.ok) return null;
@@ -281,7 +182,6 @@ function findMuseAvatarElement(museName) {
     const style = window.getComputedStyle(img);
     const br = parseFloat(style.borderRadius || '0');
     if (style.borderRadius?.includes('%') || br >= 14) score += 3;
-
     if (rect.top >= 0 && rect.top <= 240) score += 2;
 
     if (score >= 5 && score > bestScore) {
@@ -289,7 +189,6 @@ function findMuseAvatarElement(museName) {
       bestEl = img;
     }
   }
-
   return bestEl;
 }
 
@@ -300,149 +199,14 @@ async function syncMuseAvatar(museName) {
   const src = imgEl.currentSrc || imgEl.src;
   if (!src || src === lastSentAvatarSrc) return;
 
-  let data = await fetchAsBase64(src, 2 * 1024 * 1024);
+  let data = await fetchAsBase64(src);
   if (!data || !data.base64) {
     data = imageToBase64ViaCanvas(imgEl);
   }
   if (data && data.base64) {
     lastSentAvatarSrc = src;
-    safePostMessage({
-      type: 'avatar',
-      dataBase64: data.base64
-    });
+    safePostMessage({ type: 'avatar', dataBase64: data.base64 });
   }
-}
-
-async function collectNewAttachments(beforeSnap) {
-  const attachments = [];
-  const fileExtRegex = /\.(pdf|docx?|xlsx?|pptx?|csv|txt|zip|rar|mp4|mp3|wav|png|jpe?g|webp|gif)(\?|$)/i;
-
-  const newImgs = [...document.querySelectorAll('img')].filter(el => {
-    const src = el.currentSrc || el.src;
-    if (!src || beforeSnap.imgs.has(src)) return false;
-    const w = el.naturalWidth || el.getBoundingClientRect().width;
-    const h = el.naturalHeight || el.getBoundingClientRect().height;
-    return w >= 90 && h >= 90;
-  }).slice(0, 3);
-
-  for (let i = 0; i < newImgs.length; i++) {
-    const imgEl = newImgs[i];
-    const src = imgEl.currentSrc || imgEl.src;
-    let data = await fetchAsBase64(src);
-    if (!data || !data.base64) {
-      data = imageToBase64ViaCanvas(imgEl);
-    }
-    const ext = data?.mime?.includes('jpeg') ? 'jpg'
-      : data?.mime?.includes('webp') ? 'webp'
-      : 'png';
-    attachments.push({
-      type: 'image',
-      name: (imgEl.alt && imgEl.alt.trim().length > 1 ? imgEl.alt.trim().slice(0, 30) : `foto_${i + 1}`) + `.${ext}`,
-      url: src.startsWith('http') ? src : '',
-      dataBase64: data?.base64 || ''
-    });
-  }
-
-  const newLinks = [...document.querySelectorAll('a[href]')].filter(el => {
-    const href = el.href;
-    if (!href || beforeSnap.links.has(href)) return false;
-    return el.hasAttribute('download')
-      || href.startsWith('blob:')
-      || fileExtRegex.test(href)
-      || /download|export|file|artifact/i.test(href);
-  }).slice(0, 4);
-
-  for (let i = 0; i < newLinks.length; i++) {
-    const a = newLinks[i];
-    const href = a.href;
-    const rawName = (a.getAttribute('download') || a.innerText || '').trim();
-    const fallbackName = href.split('/').pop()?.split('?')[0] || `file_${i + 1}`;
-    const name = (rawName.length > 0 && rawName.length <= 60) ? rawName : fallbackName;
-
-    let dataBase64 = '';
-    if (href.startsWith('blob:')) {
-      const blobData = await fetchAsBase64(href);
-      dataBase64 = blobData?.base64 || '';
-    }
-
-    attachments.push({
-      type: 'file',
-      name,
-      url: href.startsWith('http') ? href : '',
-      dataBase64
-    });
-  }
-
-  return attachments;
-}
-
-function waitForReply(beforeText, sentPrompt, anchor, beforeSnap, museName, isDeepMode) {
-  let lastClean = '';
-  let stableCount = 0;
-  let elapsed = 0;
-  let finishing = false;
-  const POLL_MS = 300;
-  const MAX_WAIT_MS = isDeepMode ? 300000 : 90000;
-  const REQUIRED_STABLE = isDeepMode ? 5 : 2;
-
-  const timer = setInterval(async () => {
-    if (finishing) return;
-    elapsed += POLL_MS;
-    if (elapsed < 600) return;
-
-    const currentText = (document.body.innerText || '').trim();
-
-    if (isPageBusy(currentText)) {
-      stableCount = 0;
-      if (elapsed >= MAX_WAIT_MS) {
-        finishing = true;
-        clearInterval(timer);
-        await syncMuseAvatar(museName);
-        const attachments = await collectNewAttachments(beforeSnap);
-        safePostMessage({
-          type: 'reply',
-          text: lastClean || (isDeepMode ? '[Waktu tunggu habis (5 menit)]' : '[Waktu tunggu habis]'),
-          attachments
-        });
-      }
-      return;
-    }
-
-    let afterPrompt = '';
-    const anchorIdx = anchor ? currentText.lastIndexOf(anchor) : -1;
-    if (anchorIdx !== -1) {
-      afterPrompt = currentText.slice(anchorIdx + anchor.length);
-    } else if (currentText.length > beforeText.length + 10) {
-      afterPrompt = currentText.slice(beforeText.length).replace(sentPrompt, '');
-    }
-
-    const cleaned = cleanReplyText(afterPrompt);
-    const hasNewImg = [...document.querySelectorAll('img')].some(el => {
-      const src = el.currentSrc || el.src;
-      return src && !beforeSnap.imgs.has(src) && (el.naturalWidth || 0) >= 90;
-    });
-
-    if (cleaned.length >= 2 || hasNewImg) {
-      if (cleaned === lastClean) {
-        stableCount++;
-      } else {
-        lastClean = cleaned;
-        stableCount = 0;
-      }
-    }
-
-    if (stableCount >= REQUIRED_STABLE || elapsed >= MAX_WAIT_MS) {
-      finishing = true;
-      clearInterval(timer);
-      await syncMuseAvatar(museName);
-      const attachments = await collectNewAttachments(beforeSnap);
-      safePostMessage({
-        type: 'reply',
-        text: lastClean || (attachments.length > 0 ? '[Mengirim lampiran]' : '[Belum ada balasan terbaca]'),
-        attachments
-      });
-    }
-  }, POLL_MS);
 }
 
 function scrapeBountyPage() {
@@ -453,7 +217,7 @@ function scrapeBountyPage() {
   return {
     title,
     url: window.location.href,
-    text: rawText.slice(0, 2600)
+    text: rawText.slice(0, 2800)
   };
 }
 
@@ -466,7 +230,7 @@ function fillBountySubmission(answerText) {
       safePostMessage({
         type: 'bounty_filled',
         success: true,
-        message: 'Jawaban ditempel ke kotak submit! Silakan cek lalu tekan Submit.'
+        message: 'Laporan ditempel ke kotak submit make.fun!'
       });
       return true;
     }
@@ -484,7 +248,7 @@ function fillBountySubmission(answerText) {
         safePostMessage({
           type: 'bounty_filled',
           success: false,
-          message: 'Kotak submit belum tampil. Jawaban sudah disalin—tempel manual ya.'
+          message: 'Kotak submit belum tampil. Teks sudah disalin ke clipboard.'
         });
       }
     }, 800);
@@ -492,9 +256,67 @@ function fillBountySubmission(answerText) {
     safePostMessage({
       type: 'bounty_filled',
       success: false,
-      message: 'Buka dulu halaman Submit entry. Jawaban sudah disalin ke clipboard.'
+      message: 'Buka dulu form Submit entry. Teks sudah disalin ke clipboard.'
     });
   }
+}
+
+function grabLatestReport() {
+  let raw = (document.body.innerText || '').trim();
+  const footerIdx = raw.search(/\n?\s*(Kirim pesan|Send a message|Send message)/i);
+  if (footerIdx !== -1) raw = raw.slice(0, footerIdx);
+
+  const marker = '[AKHIR MEMO]';
+  const lastMarkerIdx = raw.lastIndexOf(marker);
+  let excerpt = lastMarkerIdx !== -1
+    ? raw.slice(lastMarkerIdx + marker.length)
+    : raw.slice(-1600);
+
+  excerpt = excerpt
+    .replace(/^\s*\.{3}\s*$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  safePostMessage({
+    type: 'report_grabbed',
+    text: excerpt.slice(0, 2200)
+  });
+}
+
+function dispatchMemo(msg) {
+  const museName = msg.museName || '';
+  syncMuseAvatar(museName);
+
+  const input = findChatInput();
+  if (!input) {
+    safePostMessage({
+      type: 'memo_dispatched',
+      success: false,
+      message: 'Kotak chat belum terlihat. Pastikan sudah login dan buka ruang chat staf ini.'
+    });
+    return;
+  }
+
+  setInputText(input, msg.text || '');
+  setTimeout(() => {
+    triggerSend(input);
+    setTimeout(() => {
+      const stillFilled = getInputText(input).length > 10;
+      if (stillFilled) {
+        clickSendButtonNear(input);
+      }
+      setTimeout(() => {
+        const cleared = getInputText(input).length <= 10;
+        safePostMessage({
+          type: 'memo_dispatched',
+          success: cleared,
+          message: cleared
+            ? 'Surat tugas terkirim ke cloud! Kamu bebas tutup APK.'
+            : 'Teks sudah masuk ke kotak chat, silakan tekan tombol kirim manual.'
+        });
+      }, 500);
+    }, 800);
+  }, 120);
 }
 
 function handleNativeMessage(msg) {
@@ -516,37 +338,17 @@ function handleNativeMessage(msg) {
     return;
   }
 
-  if (msg.type === 'send') {
-    const museName = msg.museName || '';
-    syncMuseAvatar(museName);
+  if (msg.type === 'grab_report') {
+    grabLatestReport();
+    return;
+  }
 
-    const input = findChatInput();
-    if (!input) {
-      safePostMessage({
-        type: 'reply',
-        text: '[Kotak chat belum terlihat. Buka tab Muse ini lalu pilih obrolan dulu]',
-        attachments: []
-      });
-      return;
-    }
-
-    const beforeText = (document.body.innerText || '').trim();
-    const beforeSnap = snapshotMedia();
-    const anchor = msg.anchor || '';
-    const outgoingAtts = Array.isArray(msg.attachments) ? msg.attachments : [];
-
-    const hasAttached = attachFilesToPage(outgoingAtts, input);
-    const sendDelay = hasAttached ? 1400 : 100;
-
-    setInputText(input, msg.text);
-    setTimeout(() => {
-      triggerSend(input);
-      waitForReply(beforeText, msg.text, anchor, beforeSnap, museName, !!msg.isDeepMode);
-    }, sendDelay);
+  if (msg.type === 'dispatch_memo') {
+    dispatchMemo(msg);
   }
 }
 
 connectPort();
 if (!isMakeFun) {
-  setTimeout(() => syncMuseAvatar(''), 3500);
+  setTimeout(() => syncMuseAvatar(''), 3000);
 }
