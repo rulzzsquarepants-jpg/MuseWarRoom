@@ -42,7 +42,7 @@ function triggerSend(el) {
       const sendBtn = buttons.reverse().find(b => !b.disabled);
       if (sendBtn) sendBtn.click();
     }
-  }, 250);
+  }, 200);
 }
 
 function cleanReplyText(raw) {
@@ -55,7 +55,11 @@ function cleanReplyText(raw) {
 
   text = text
     .replace(/^\s*Anda:\s*/gim, '')
+    .replace(/\bmasih mengirim\b/gi, '')
+    .replace(/\bmengirim\.\.\.\b/gi, '')
     .replace(/\bsedang bekerja\b/gi, '')
+    .replace(/\bsedang mengetik\b/gi, '')
+    .replace(/\bsedang memproses\b/gi, '')
     .replace(/\bworking\.\.\.\b/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -64,10 +68,14 @@ function cleanReplyText(raw) {
 }
 
 function isPageBusy(fullText) {
-  const tail = fullText.slice(-250).toLowerCase();
+  const tail = fullText.slice(-300).toLowerCase();
   return (
+    tail.includes('masih mengirim') ||
+    tail.includes('mengirim...') ||
     tail.includes('sedang bekerja') ||
     tail.includes('sedang mengetik') ||
+    tail.includes('sedang memproses') ||
+    tail.includes('sending') ||
     tail.includes('thinking') ||
     tail.includes('generating')
   );
@@ -194,7 +202,7 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
 
   const timer = setInterval(async () => {
     if (finishing) return;
-    elapsed += 800;
+    elapsed += 500;
     const currentText = (document.body.innerText || '').trim();
 
     if (isPageBusy(currentText)) {
@@ -245,7 +253,7 @@ function waitForReply(beforeText, sentPrompt, anchor, beforeSnap) {
         attachments
       });
     }
-  }, 800);
+  }, 500);
 }
 
 port.onMessage.addListener((msg) => {
@@ -266,6 +274,6 @@ port.onMessage.addListener((msg) => {
     setTimeout(() => {
       triggerSend(input);
       waitForReply(beforeText, msg.text, anchor, beforeSnap);
-    }, 150);
+    }, 120);
   }
 });
