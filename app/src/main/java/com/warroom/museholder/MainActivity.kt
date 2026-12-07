@@ -66,6 +66,7 @@ private const val CONFIG_URL = "https://raw.githubusercontent.com/$GITHUB_REPO/m
 private const val LATEST_RELEASE_API = "https://api.github.com/repos/$GITHUB_REPO/releases/latest"
 private const val TASKS_FILE_NAME = "office_tasks.json"
 private const val CONFIG_CACHE_FILE = "warroom_config_cache.json"
+private const val STAFF_COUNT = 4
 
 private val VoidBg = Color(0xFF07090F)
 private val GlassSurface = Color(0xFF101522)
@@ -109,9 +110,10 @@ data class AppUpdateInfo(
 )
 
 private val defaultColors = listOf(
-    Color(0xFFC084FC) to Color(0xFF171124),
-    Color(0xFFFBBF24) to Color(0xFF1C170F),
-    Color(0xFF34D399) to Color(0xFF0E1D1A)
+    Color(0xFFC084FC) to Color(0xFF171124), // Albedo - Neon Violet
+    Color(0xFFFBBF24) to Color(0xFF1C170F), // Demiurge - Solar Amber
+    Color(0xFF34D399) to Color(0xFF0E1D1A), // Sebastian - Cyber Emerald
+    Color(0xFF22D3EE) to Color(0xFF0C1D26)  // Cocytus - Electric Cyan
 )
 
 private fun defaultConfig(): WarRoomConfig = WarRoomConfig(
@@ -119,7 +121,8 @@ private fun defaultConfig(): WarRoomConfig = WarRoomConfig(
     profiles = listOf(
         MuseProfile("Albedo", "Kreatif & Riset", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[0].first, defaultColors[0].second),
         MuseProfile("Demiurge", "Strategi & Kode", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[1].first, defaultColors[1].second),
-        MuseProfile("Sebastian", "Eksekutor Utama", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[2].first, defaultColors[2].second)
+        MuseProfile("Sebastian", "Eksekutor Utama", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[2].first, defaultColors[2].second),
+        MuseProfile("Cocytus", "Generalis & Eksekusi", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[3].first, defaultColors[3].second)
     )
 )
 
@@ -129,21 +132,19 @@ private fun parseConfig(jsonStr: String): WarRoomConfig? {
         val fallback = defaultConfig()
         val userName = root.optString("userName", fallback.userName).ifBlank { fallback.userName }
         val profArr = root.optJSONArray("profiles")
-        val profiles = if (profArr != null && profArr.length() >= 3) {
-            (0 until 3).map { idx ->
-                val obj = profArr.optJSONObject(idx)
-                val def = fallback.profiles[idx]
-                val (accent, bubble) = defaultColors[idx]
-                val rawRole = obj?.optString("role", "") ?: ""
-                MuseProfile(
-                    name = obj?.optString("name", def.name)?.ifBlank { def.name } ?: def.name,
-                    role = if (rawRole.isBlank() || rawRole.equals("AI", true)) def.role else rawRole,
-                    directive = obj?.optString("directive", def.directive)?.ifBlank { def.directive } ?: def.directive,
-                    accentColor = accent,
-                    bubbleColor = bubble
-                )
-            }
-        } else fallback.profiles
+        val profiles = (0 until STAFF_COUNT).map { idx ->
+            val obj = if (profArr != null && idx < profArr.length()) profArr.optJSONObject(idx) else null
+            val def = fallback.profiles[idx]
+            val (accent, bubble) = defaultColors[idx]
+            val rawRole = obj?.optString("role", "") ?: ""
+            MuseProfile(
+                name = obj?.optString("name", def.name)?.ifBlank { def.name } ?: def.name,
+                role = if (rawRole.isBlank() || rawRole.equals("AI", true)) def.role else rawRole,
+                directive = obj?.optString("directive", def.directive)?.ifBlank { def.directive } ?: def.directive,
+                accentColor = accent,
+                bubbleColor = bubble
+            )
+        }
         WarRoomConfig(userName = userName, profiles = profiles)
     } catch (_: Exception) {
         null
@@ -190,7 +191,7 @@ private fun loadOfficeTasks(context: Context): List<OfficeTask> {
                 id = obj.optString("id", "$i"),
                 title = obj.optString("title", "Tugas"),
                 url = obj.optString("url", ""),
-                staffIndex = obj.optInt("staffIndex", 0).coerceIn(0, 2),
+                staffIndex = obj.optInt("staffIndex", 0).coerceIn(0, STAFF_COUNT - 1),
                 status = obj.optString("status", "Terkirim ke Cloud"),
                 reportText = obj.optString("reportText", ""),
                 createdAt = obj.optLong("createdAt", System.currentTimeMillis())
@@ -338,22 +339,22 @@ class MainActivity : ComponentActivity() {
     private val sessions = mutableListOf<GeckoSession>()
     private lateinit var bountySession: GeckoSession
 
-    private val ports = arrayOfNulls<WebExtension.Port>(3)
+    private val ports = arrayOfNulls<WebExtension.Port>(STAFF_COUNT)
     private var bountyPort: WebExtension.Port? = null
 
-    private val pendingDispatch = arrayOfNulls<CompletableDeferred<Pair<Boolean, String>>>(3)
-    private val pendingGrab = arrayOfNulls<CompletableDeferred<String>>(3)
+    private val pendingDispatch = arrayOfNulls<CompletableDeferred<Pair<Boolean, String>>>(STAFF_COUNT)
+    private val pendingGrab = arrayOfNulls<CompletableDeferred<String>>(STAFF_COUNT)
     private var pendingScrape: CompletableDeferred<BountyScraped>? = null
     private var pendingFill: CompletableDeferred<Pair<Boolean, String>>? = null
 
-    private val avatarVersions = mutableStateListOf(0L, 0L, 0L)
-    private val portConnected = mutableStateListOf(false, false, false)
+    private val avatarVersions = mutableStateListOf(0L, 0L, 0L, 0L)
+    private val portConnected = mutableStateListOf(false, false, false, false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runtime = GeckoRuntime.create(this)
 
-        listOf("muse_1", "muse_2", "muse_3").forEach { id ->
+        listOf("muse_1", "muse_2", "muse_3", "muse_4").forEach { id ->
             val settings = GeckoSessionSettings.Builder().contextId("container_$id").build()
             sessions.add(GeckoSession(settings).apply { open(runtime) })
         }
@@ -547,7 +548,7 @@ class MainActivity : ComponentActivity() {
 private fun MuseAvatar(museIndex: Int, name: String, accentColor: Color, avatarVersion: Long, size: Dp = 36.dp) {
     val context = LocalContext.current
     val bitmap = remember(museIndex, avatarVersion) {
-        if (museIndex !in 0..2) null
+        if (museIndex !in 0 until STAFF_COUNT) null
         else File(context.filesDir, "avatars/muse_$museIndex.png")
             .takeIf { it.exists() }
             ?.let { BitmapFactory.decodeFile(it.absolutePath)?.asImageBitmap() }
@@ -590,13 +591,15 @@ fun OfficeApp(
 
     var config by remember { mutableStateOf(loadCachedConfig(context)) }
     val profiles = config.profiles
+    // Tab: 0 = Kantor, 1..4 = Staf 1..4, 5 = Bounty
+    val bountyTabIdx = STAFF_COUNT + 1
     val tabs = listOf("Kantor") + profiles.map { it.name } + listOf("Bounty")
 
     var selectedTab by remember { mutableIntStateOf(0) }
     val tasks = remember { mutableStateListOf<OfficeTask>().apply { addAll(loadOfficeTasks(context)) } }
 
     var quickMemoText by remember { mutableStateOf("") }
-    var quickMemoStaff by remember { mutableIntStateOf(2) } // default Sebastian
+    var quickMemoStaff by remember { mutableIntStateOf(2) }
     var bannerText by remember { mutableStateOf("") }
     var pendingBounty by remember { mutableStateOf<BountyScraped?>(null) }
     var relayTask by remember { mutableStateOf<OfficeTask?>(null) }
@@ -607,13 +610,13 @@ fun OfficeApp(
     var cachedApkFile by remember { mutableStateOf<File?>(null) }
 
     val activeWebSession = when (selectedTab) {
-        in 1..3 -> sessions[selectedTab - 1]
-        4 -> bountySession
+        in 1..STAFF_COUNT -> sessions[selectedTab - 1]
+        bountyTabIdx -> bountySession
         else -> null
     }
 
     LaunchedEffect(selectedTab) {
-        bountySession.setActive(selectedTab == 4)
+        bountySession.setActive(selectedTab == bountyTabIdx)
         sessions.forEachIndexed { idx, s -> s.setActive(selectedTab == idx + 1) }
     }
 
@@ -676,7 +679,7 @@ fun OfficeApp(
             onDismissRequest = { pendingBounty = null },
             containerColor = GlassSurface,
             title = {
-                Text("Tugaskan Bounty", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Text("Tugaskan Bounty (4 Staf)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -724,7 +727,7 @@ fun OfficeApp(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                    MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 32.dp)
+                                    MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 30.dp)
                                     Spacer(Modifier.width(10.dp))
                                     Column {
                                         Text(p.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -806,22 +809,22 @@ fun OfficeApp(
             .imePadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Bilah Navigasi 5 Tab
+            // Bilah Navigasi 6 Tab (Kantor + 4 Staf + Bounty)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = GlassSurface.copy(alpha = 0.94f),
                 border = BorderStroke(1.dp, GlassBorder),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp)
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                Row(modifier = Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(modifier = Modifier.fillMaxWidth().padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     tabs.forEachIndexed { index, title ->
                         val isSelected = selectedTab == index
                         val tabAccent = when (index) {
                             0 -> UserAccent
-                            4 -> BountyAccent
+                            bountyTabIdx -> BountyAccent
                             else -> profiles[index - 1].accentColor
                         }
-                        val dotColor = if (index in 1..3) {
+                        val dotColor = if (index in 1..STAFF_COUNT) {
                             if (portConnected.getOrElse(index - 1) { false }) Color(0xFF34D399) else Color(0xFF475569)
                         } else tabAccent
 
@@ -829,19 +832,19 @@ fun OfficeApp(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .weight(1f)
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(13.dp))
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(12.dp))
                                 .background(if (isSelected) tabAccent.copy(alpha = 0.18f) else Color.Transparent)
-                                .border(1.dp, if (isSelected) tabAccent.copy(alpha = 0.65f) else Color.Transparent, RoundedCornerShape(13.dp))
+                                .border(1.dp, if (isSelected) tabAccent.copy(alpha = 0.65f) else Color.Transparent, RoundedCornerShape(12.dp))
                                 .clickable {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     selectedTab = index
                                 }
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center, modifier = Modifier.padding(horizontal = 2.dp)) {
-                                if (index in 1..4) {
-                                    Box(Modifier.size(6.dp).clip(CircleShape).background(dotColor))
-                                    Spacer(Modifier.width(4.dp))
+                                if (index in 1..bountyTabIdx) {
+                                    Box(Modifier.size(5.dp).clip(CircleShape).background(dotColor))
+                                    Spacer(Modifier.width(3.dp))
                                 }
                                 Text(
                                     text = title,
@@ -849,7 +852,7 @@ fun OfficeApp(
                                     overflow = TextOverflow.Ellipsis,
                                     style = MaterialTheme.typography.labelMedium.copy(
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        fontSize = 11.sp
+                                        fontSize = 10.sp
                                     ),
                                     color = if (isSelected) Color.White else Color(0xFF94A3B8)
                                 )
@@ -861,7 +864,6 @@ fun OfficeApp(
 
             // Area Konten Utama
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                // 1 GeckoView Tunggal (Ringan, Anti Lag, Anti Layar Hitam)
                 AndroidView(
                     factory = { ctx ->
                         GeckoView(ctx).apply {
@@ -888,8 +890,8 @@ fun OfficeApp(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Overlay Bilik Staf (Tab 1..3)
-                if (selectedTab in 1..3) {
+                // Overlay Bilik Staf (Tab 1..4)
+                if (selectedTab in 1..STAFF_COUNT) {
                     val staffIdx = selectedTab - 1
                     val p = profiles[staffIdx]
                     Row(
@@ -941,7 +943,7 @@ fun OfficeApp(
                 }
 
                 // Overlay Tab Bounty (make.fun)
-                if (selectedTab == 4) {
+                if (selectedTab == bountyTabIdx) {
                     Row(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 14.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -979,7 +981,7 @@ fun OfficeApp(
                     }
                 }
 
-                // Tab 0: MEJA DIREKTUR (KANTOR)
+                // Tab 0: MEJA DIREKTUR (KANTOR - 4 STAF)
                 if (selectedTab == 0) {
                     Column(
                         modifier = Modifier
@@ -987,7 +989,6 @@ fun OfficeApp(
                             .background(VoidBg)
                             .padding(horizontal = 12.dp)
                     ) {
-                        // Header Kantor
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -995,7 +996,7 @@ fun OfficeApp(
                         ) {
                             Column {
                                 Text(
-                                    text = "KANTOR MUSE • MEJA DIREKTUR",
+                                    text = "KANTOR MUSE • 4 STAF AKTIF",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = FontFamily.Monospace,
                                         letterSpacing = 1.2.sp,
@@ -1072,34 +1073,44 @@ fun OfficeApp(
                             }
                         }
 
-                        // Kartu Status 3 Staf
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        // Grid 2x2 Kartu Status 4 Staf
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
                         ) {
-                            profiles.forEachIndexed { idx, p ->
-                                val activeCount = tasks.count { it.staffIndex == idx && it.status != "Selesai" }
-                                val isOnline = portConnected.getOrElse(idx) { false }
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = p.bubbleColor,
-                                    border = BorderStroke(1.dp, p.accentColor.copy(alpha = 0.4f)),
-                                    modifier = Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).clickable {
-                                        selectedTab = idx + 1
-                                    }
+                            profiles.chunked(2).forEachIndexed { rowIdx, rowItems ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Column(
-                                        modifier = Modifier.padding(10.dp),
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 36.dp)
-                                        Spacer(Modifier.height(6.dp))
-                                        Text(p.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
-                                        Text(
-                                            text = if (activeCount > 0) "$activeCount tugas" else if (isOnline) "Siap" else "Buka tab",
-                                            color = if (activeCount > 0) Color(0xFFFBBF24) else if (isOnline) Color(0xFF34D399) else Color(0xFF94A3B8),
-                                            fontSize = 10.sp
-                                        )
+                                    rowItems.forEachIndexed { colIdx, p ->
+                                        val idx = rowIdx * 2 + colIdx
+                                        val activeCount = tasks.count { it.staffIndex == idx && it.status != "Selesai" }
+                                        val isOnline = portConnected.getOrElse(idx) { false }
+                                        Surface(
+                                            shape = RoundedCornerShape(14.dp),
+                                            color = p.bubbleColor,
+                                            border = BorderStroke(1.dp, p.accentColor.copy(alpha = 0.4f)),
+                                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).clickable {
+                                                selectedTab = idx + 1
+                                            }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 34.dp)
+                                                Spacer(Modifier.width(8.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(p.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(
+                                                        text = if (activeCount > 0) "$activeCount tugas" else if (isOnline) "Siap" else "Buka tab",
+                                                        color = if (activeCount > 0) Color(0xFFFBBF24) else if (isOnline) Color(0xFF34D399) else Color(0xFF94A3B8),
+                                                        fontSize = 10.sp
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1113,29 +1124,32 @@ fun OfficeApp(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(bottom = 6.dp)) {
                                     profiles.forEachIndexed { idx, p ->
                                         val picked = quickMemoStaff == idx
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = if (picked) p.accentColor.copy(alpha = 0.22f) else Color.Transparent,
                                             border = BorderStroke(1.dp, if (picked) p.accentColor else GlassBorder),
-                                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { quickMemoStaff = idx }
+                                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).clickable { quickMemoStaff = idx }
                                         ) {
-                                            Text(
-                                                text = p.name,
-                                                fontSize = 11.sp,
-                                                fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (picked) Color.White else Color(0xFF94A3B8),
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                            )
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)) {
+                                                Text(
+                                                    text = p.name,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (picked) Color.White else Color(0xFF94A3B8)
+                                                )
+                                            }
                                         }
                                     }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Box(modifier = Modifier.weight(1f)) {
                                         if (quickMemoText.isEmpty()) {
-                                            Text("Tulis memo tugas cepat untuk ${profiles[quickMemoStaff].name}...", fontSize = 13.sp, color = Color(0xFF64748B))
+                                            Text("Tulis memo cepat untuk ${profiles[quickMemoStaff].name}...", fontSize = 13.sp, color = Color(0xFF64748B))
                                         }
                                         BasicTextField(
                                             value = quickMemoText,
@@ -1182,7 +1196,7 @@ fun OfficeApp(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = BountyAccent,
-                                modifier = Modifier.clickable { selectedTab = 4 }
+                                modifier = Modifier.clickable { selectedTab = bountyTabIdx }
                             )
                         }
 
@@ -1290,7 +1304,7 @@ fun OfficeApp(
                                                         color = BountyAccent.copy(alpha = 0.18f),
                                                         modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
                                                             clipboard.setText(AnnotatedString(task.reportText))
-                                                            selectedTab = 4
+                                                            selectedTab = bountyTabIdx
                                                             scope.launch {
                                                                 delay(300)
                                                                 bannerText = onFillBounty(task.reportText).second
@@ -1309,7 +1323,7 @@ fun OfficeApp(
                     }
                 }
 
-                // Banner Notifikasi Melayang (tampil di semua tab)
+                // Banner Notifikasi Melayang
                 if (bannerText.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
