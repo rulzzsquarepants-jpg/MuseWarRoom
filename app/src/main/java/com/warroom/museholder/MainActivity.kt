@@ -119,10 +119,34 @@ private val defaultColors = listOf(
 private fun defaultConfig(): WarRoomConfig = WarRoomConfig(
     userName = "Tuan",
     profiles = listOf(
-        MuseProfile("Albedo", "Kreatif & Riset", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[0].first, defaultColors[0].second),
-        MuseProfile("Demiurge", "Strategi & Kode", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[1].first, defaultColors[1].second),
-        MuseProfile("Sebastian", "Eksekutor Utama", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[2].first, defaultColors[2].second),
-        MuseProfile("Cocytus", "Generalis & Eksekusi", "Kerjakan proyek secara tuntas dan otonom.", defaultColors[3].first, defaultColors[3].second)
+        MuseProfile(
+            name = "Albedo",
+            role = "Copy & Hook Kreatif",
+            directive = "Fokus pada penulisan pendek, slogan, naming, ide produk, dan hook tajam tanpa klise AI.",
+            accentColor = defaultColors[0].first,
+            bubbleColor = defaultColors[0].second
+        ),
+        MuseProfile(
+            name = "Demiurge",
+            role = "Riset & Strategi",
+            directive = "Fokus pada riset mendalam, analisis data/prediksi, dan argumen terstruktur dengan angka serta bukti nyata.",
+            accentColor = defaultColors[1].first,
+            bubbleColor = defaultColors[1].second
+        ),
+        MuseProfile(
+            name = "Sebastian",
+            role = "Kode & Otomasi",
+            directive = "Fokus pada pembuatan kode, skrip, debugging, dan solusi teknis siap pakai tanpa placeholder.",
+            accentColor = defaultColors[2].first,
+            bubbleColor = defaultColors[2].second
+        ),
+        MuseProfile(
+            name = "Cocytus",
+            role = "Produk & Eksekusi",
+            directive = "Fokus pada uji coba produk, skenario game, evaluasi fitur, dan eksekusi tugas umum secara tuntas.",
+            accentColor = defaultColors[3].first,
+            bubbleColor = defaultColors[3].second
+        )
     )
 )
 
@@ -591,7 +615,6 @@ fun OfficeApp(
 
     var config by remember { mutableStateOf(loadCachedConfig(context)) }
     val profiles = config.profiles
-    // Tab: 0 = Kantor, 1..4 = Staf 1..4, 5 = Bounty
     val bountyTabIdx = STAFF_COUNT + 1
     val tabs = listOf("Kantor") + profiles.map { it.name } + listOf("Bounty")
 
@@ -672,7 +695,6 @@ fun OfficeApp(
 
     LaunchedEffect(Unit) { triggerSync(manual = false) }
 
-    // Dialog Pilih Staf saat klik "Tugaskan" di Tab Bounty
     val bountyToAssign = pendingBounty
     if (bountyToAssign != null) {
         AlertDialog(
@@ -705,17 +727,19 @@ fun OfficeApp(
                                 pendingBounty = null
                                 val memo = buildString {
                                     appendLine("[SURAT TUGAS OTONOM — KANTOR MUSE]")
-                                    appendLine("Untuk: ${p.name} | Dari: ${config.userName}")
+                                    appendLine("Untuk: ${p.name} (${p.role}) | Dari: ${config.userName}")
+                                    appendLine("Fokus Peran: ${p.directive}")
                                     appendLine("Proyek Bounty: ${bountyToAssign.title}")
                                     appendLine("Tautan: ${bountyToAssign.url}")
                                     appendLine()
                                     appendLine("Detail Bounty:")
                                     appendLine(bountyToAssign.text.take(2000))
                                     appendLine()
-                                    appendLine("INSTRUKSI EKSEKUSI:")
-                                    appendLine("1. Baca seluruh syarat bounty secara teliti (termasuk format teks/kode/gambar).")
-                                    appendLine("2. Kerjakan sampai tuntas dan langsung SUBMIT entry terbaikmu ke make.fun lewat agent yang terhubung tanpa perlu menunggu konfirmasi lagi.")
-                                    appendLine("3. Setelah berhasil submit, tulis laporan ringkas (status submit & inti hasil).")
+                                    appendLine("INSTRUKSI EKSEKUSI (PROTOKOL JUARA):")
+                                    appendLine("1. Bedah seluruh syarat bounty (bahasa, batas kata/kalimat, format) dan cek entry peserta lain di halaman jika terlihat agar tidak mengulang ide pasaran.")
+                                    appendLine("2. Susun 3 sudut pandang berbeda secara internal, kritik kelemahannya, buang semua kalimat klise AI, lalu pilih 1 versi paling tajam dan orisinal.")
+                                    appendLine("3. Pastikan hasil akhir 100% sesuai format yang diminta, lalu langsung SUBMIT ke make.fun lewat agent yang terhubung tanpa menunggu konfirmasi.")
+                                    appendLine("4. Tulis laporan ringkas berisi status submit dan isi final yang dikirim.")
                                     append("[AKHIR MEMO]")
                                 }
                                 sendAutonomousMemo(idx, bountyToAssign.title, bountyToAssign.url, memo)
@@ -726,14 +750,15 @@ fun OfficeApp(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                                     MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 30.dp)
                                     Spacer(Modifier.width(10.dp))
                                     Column {
                                         Text(p.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                        Text(p.role, color = p.accentColor, fontSize = 11.sp)
+                                        Text(p.role, color = p.accentColor, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
+                                Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = if (activeCount == 0) "Kosong" else "$activeCount aktif",
                                     color = if (activeCount == 0) Color(0xFF34D399) else Color(0xFFFBBF24),
@@ -752,7 +777,6 @@ fun OfficeApp(
         )
     }
 
-    // Dialog Estafet Laporan ke Staf Lain
     val taskToRelay = relayTask
     if (taskToRelay != null) {
         AlertDialog(
@@ -777,7 +801,7 @@ fun OfficeApp(
                                         appendLine("Hasil dari $fromName:")
                                         appendLine(taskToRelay.reportText.take(1800))
                                         appendLine()
-                                        appendLine("INSTRUKSI: Audit, poles menjadi versi lebih mematikan, lalu langsung submit ke make.fun jika belum disubmit.")
+                                        appendLine("INSTRUKSI: Audit secara tajam, buang klise AI, poles ke versi terbaik, lalu langsung submit ke make.fun jika belum disubmit.")
                                         append("[AKHIR MEMO]")
                                     }
                                     sendAutonomousMemo(idx, "Estafet: ${taskToRelay.title}", taskToRelay.url, memo)
@@ -809,7 +833,6 @@ fun OfficeApp(
             .imePadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Bilah Navigasi 6 Tab (Kantor + 4 Staf + Bounty)
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = GlassSurface.copy(alpha = 0.94f),
@@ -862,7 +885,6 @@ fun OfficeApp(
                 }
             }
 
-            // Area Konten Utama
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 AndroidView(
                     factory = { ctx ->
@@ -890,7 +912,6 @@ fun OfficeApp(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Overlay Bilik Staf (Tab 1..4)
                 if (selectedTab in 1..STAFF_COUNT) {
                     val staffIdx = selectedTab - 1
                     val p = profiles[staffIdx]
@@ -942,7 +963,6 @@ fun OfficeApp(
                     }
                 }
 
-                // Overlay Tab Bounty (make.fun)
                 if (selectedTab == bountyTabIdx) {
                     Row(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 14.dp),
@@ -981,7 +1001,6 @@ fun OfficeApp(
                     }
                 }
 
-                // Tab 0: MEJA DIREKTUR (KANTOR - 4 STAF)
                 if (selectedTab == 0) {
                     Column(
                         modifier = Modifier
@@ -1023,7 +1042,6 @@ fun OfficeApp(
                             }
                         }
 
-                        // Banner Update APK
                         val upd = availableUpdate
                         AnimatedVisibility(visible = upd != null, enter = fadeIn(), exit = fadeOut()) {
                             if (upd != null) {
@@ -1073,7 +1091,6 @@ fun OfficeApp(
                             }
                         }
 
-                        // Grid 2x2 Kartu Status 4 Staf
                         Column(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
@@ -1116,7 +1133,6 @@ fun OfficeApp(
                             }
                         }
 
-                        // Memo Cepat Direktur
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = GlassSurface,
@@ -1184,7 +1200,6 @@ fun OfficeApp(
                             }
                         }
 
-                        // Papan Proyek & Laporan
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1323,7 +1338,6 @@ fun OfficeApp(
                     }
                 }
 
-                // Banner Notifikasi Melayang
                 if (bannerText.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
