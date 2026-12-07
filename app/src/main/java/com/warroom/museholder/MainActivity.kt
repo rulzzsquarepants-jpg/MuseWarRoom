@@ -19,9 +19,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -68,6 +70,20 @@ private const val TASKS_FILE_NAME = "office_tasks.json"
 private const val CONFIG_CACHE_FILE = "warroom_config_cache.json"
 private const val STAFF_COUNT = 4
 
+private const val STATUS_WORKING = "Garap (Cloud)"
+private const val STATUS_SUBMITTED = "Submitted"
+private const val STATUS_JUDGING = "Judging"
+private const val STATUS_WON = "Menang 🏆"
+private const val STATUS_LOST = "Kalah / Tertimpa"
+
+private val ALL_STATUSES = listOf(
+    STATUS_WORKING,
+    STATUS_SUBMITTED,
+    STATUS_JUDGING,
+    STATUS_WON,
+    STATUS_LOST
+)
+
 private val VoidBg = Color(0xFF07090F)
 private val GlassSurface = Color(0xFF101522)
 private val GlassBorder = Color(0xFF232C42)
@@ -77,6 +93,7 @@ private val BountyAccent = Color(0xFFF43F5E)
 data class BountyScraped(
     val title: String,
     val url: String,
+    val prize: String = "",
     val text: String
 )
 
@@ -84,6 +101,7 @@ data class OfficeTask(
     val id: String,
     val title: String,
     val url: String,
+    val prize: String = "",
     val staffIndex: Int,
     val status: String,
     val reportText: String = "",
@@ -116,34 +134,67 @@ private val defaultColors = listOf(
     Color(0xFF22D3EE) to Color(0xFF0C1D26)  // Cocytus - Electric Cyan
 )
 
+private fun statusColor(status: String): Color = when (status) {
+    STATUS_WORKING -> Color(0xFFFBBF24)
+    STATUS_SUBMITTED -> Color(0xFF38BDF8)
+    STATUS_JUDGING -> Color(0xFFC084FC)
+    STATUS_WON -> Color(0xFF34D399)
+    STATUS_LOST -> Color(0xFFF87171)
+    else -> Color(0xFF94A3B8)
+}
+
+private fun formatRelativeTime(createdAt: Long): String {
+    val diffSec = ((System.currentTimeMillis() - createdAt) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60 -> "Baru saja"
+        diffSec < 3600 -> "${diffSec / 60}m lalu"
+        diffSec < 86400 -> "${diffSec / 3600}j lalu"
+        else -> "${diffSec / 86400}h lalu"
+    }
+}
+
+private fun normalizeBountyUrl(url: String): String =
+    url.trim().lowercase().substringBefore("?").substringBefore("#").trimEnd('/')
+
+private fun findCollidingTask(tasks: List<OfficeTask>, scraped: BountyScraped): OfficeTask? {
+    val targetUrl = normalizeBountyUrl(scraped.url)
+    val targetTitle = scraped.title.trim().lowercase()
+    return tasks.firstOrNull { t ->
+        if (t.status == STATUS_LOST) return@firstOrNull false
+        val sameUrl = targetUrl.isNotBlank() && normalizeBountyUrl(t.url) == targetUrl
+        val sameTitle = targetTitle.length >= 6 && t.title.trim().lowercase() == targetTitle
+        sameUrl || sameTitle
+    }
+}
+
 private fun defaultConfig(): WarRoomConfig = WarRoomConfig(
     userName = "Tuan",
     profiles = listOf(
         MuseProfile(
             name = "Albedo",
-            role = "Copy & Hook Kreatif",
-            directive = "Fokus pada penulisan pendek, slogan, naming, ide produk, dan hook tajam tanpa klise AI.",
+            role = "Copy & Kreatif",
+            directive = "Kuasai bounty kreatif, copywriting, roast, storytelling, dan ide produk dengan hook tajam tanpa klise AI.",
             accentColor = defaultColors[0].first,
             bubbleColor = defaultColors[0].second
         ),
         MuseProfile(
             name = "Demiurge",
             role = "Riset & Strategi",
-            directive = "Fokus pada riset mendalam, analisis data/prediksi, dan argumen terstruktur dengan angka serta bukti nyata.",
+            directive = "Kuasai bounty riset, prediksi (forecasting), strategi, dan analisis mendalam dengan data faktual terbaru.",
             accentColor = defaultColors[1].first,
             bubbleColor = defaultColors[1].second
         ),
         MuseProfile(
             name = "Sebastian",
-            role = "Kode & Otomasi",
-            directive = "Fokus pada pembuatan kode, skrip, debugging, dan solusi teknis siap pakai tanpa placeholder.",
+            role = "Kode & Game",
+            directive = "Kuasai bounty pemrograman, game interaktif, alat web, dan teknis tanpa bug dengan visual memukau.",
             accentColor = defaultColors[2].first,
             bubbleColor = defaultColors[2].second
         ),
         MuseProfile(
             name = "Cocytus",
             role = "Produk & Eksekusi",
-            directive = "Fokus pada uji coba produk, skenario game, evaluasi fitur, dan eksekusi tugas umum secara tuntas.",
+            directive = "Kuasai bounty uji coba produk, skenario permainan, resep/panduan praktis, dan eksekusi tugas umum.",
             accentColor = defaultColors[3].first,
             bubbleColor = defaultColors[3].second
         )
@@ -193,6 +244,7 @@ private fun saveOfficeTasks(context: Context, tasks: List<OfficeTask>) {
                 put("id", t.id)
                 put("title", t.title)
                 put("url", t.url)
+                put("prize", t.prize)
                 put("staffIndex", t.staffIndex)
                 put("status", t.status)
                 put("reportText", t.reportText)
@@ -211,12 +263,18 @@ private fun loadOfficeTasks(context: Context): List<OfficeTask> {
         val arr = JSONArray(file.readText())
         (0 until arr.length()).mapNotNull { i ->
             val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+            val migratedStatus = when (val raw = obj.optString("status", STATUS_WORKING)) {
+                "Terkirim ke Cloud" -> STATUS_WORKING
+                "Selesai" -> STATUS_SUBMITTED
+                else -> raw
+            }
             OfficeTask(
                 id = obj.optString("id", "$i"),
                 title = obj.optString("title", "Tugas"),
                 url = obj.optString("url", ""),
+                prize = obj.optString("prize", ""),
                 staffIndex = obj.optInt("staffIndex", 0).coerceIn(0, STAFF_COUNT - 1),
-                status = obj.optString("status", "Terkirim ke Cloud"),
+                status = migratedStatus,
                 reportText = obj.optString("reportText", ""),
                 createdAt = obj.optLong("createdAt", System.currentTimeMillis())
             )
@@ -492,9 +550,10 @@ class MainActivity : ComponentActivity() {
                             when (json.optString("type")) {
                                 "bounty_scraped" -> pendingScrape?.complete(
                                     BountyScraped(
-                                        json.optString("title", "Bounty make.fun"),
-                                        json.optString("url", ""),
-                                        json.optString("text", "")
+                                        title = json.optString("title", "Bounty make.fun"),
+                                        url = json.optString("url", ""),
+                                        prize = json.optString("prize", ""),
+                                        text = json.optString("text", "")
                                     )
                                 )
                                 "bounty_filled" -> pendingFill?.complete(
@@ -598,6 +657,24 @@ private fun MuseAvatar(museIndex: Int, name: String, accentColor: Color, avatarV
 }
 
 @Composable
+private fun StatPill(label: String, count: Int, color: Color, modifier: Modifier = Modifier) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = color.copy(alpha = 0.10f),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.35f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 6.dp, horizontal = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(count.toString(), color = color, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+            Text(label, color = Color(0xFFCBD5E1), fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
 fun OfficeApp(
     sessions: List<GeckoSession>,
     bountySession: GeckoSession,
@@ -621,11 +698,18 @@ fun OfficeApp(
     var selectedTab by remember { mutableIntStateOf(0) }
     val tasks = remember { mutableStateListOf<OfficeTask>().apply { addAll(loadOfficeTasks(context)) } }
 
+    // Filter Papan Proyek
+    var staffFilter by remember { mutableStateOf<Int?>(null) }
+    var statusFilter by remember { mutableStateOf<String?>(null) }
+    var showQuickMemo by remember { mutableStateOf(false) }
+
     var quickMemoText by remember { mutableStateOf("") }
     var quickMemoStaff by remember { mutableIntStateOf(2) }
     var bannerText by remember { mutableStateOf("") }
+
     var pendingBounty by remember { mutableStateOf<BountyScraped?>(null) }
     var relayTask by remember { mutableStateOf<OfficeTask?>(null) }
+    var statusPickerTask by remember { mutableStateOf<OfficeTask?>(null) }
 
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var isUpdatingApp by remember { mutableStateOf(false) }
@@ -669,7 +753,7 @@ fun OfficeApp(
         }
     }
 
-    fun sendAutonomousMemo(staffIdx: Int, title: String, url: String, memoBody: String) {
+    fun sendAutonomousMemo(staffIdx: Int, title: String, url: String, prize: String, memoBody: String) {
         val profile = profiles[staffIdx]
         selectedTab = staffIdx + 1
         bannerText = "Mengantar surat tugas ke meja ${profile.name}..."
@@ -684,8 +768,9 @@ fun OfficeApp(
                         id = "${System.currentTimeMillis()}",
                         title = title,
                         url = url,
+                        prize = prize,
                         staffIndex = staffIdx,
-                        status = "Terkirim ke Cloud"
+                        status = STATUS_WORKING
                     )
                 )
                 persistTasks()
@@ -695,13 +780,74 @@ fun OfficeApp(
 
     LaunchedEffect(Unit) { triggerSync(manual = false) }
 
+    // Dialog Pilih Status 5 Tahap
+    val taskForStatus = statusPickerTask
+    if (taskForStatus != null) {
+        AlertDialog(
+            onDismissRequest = { statusPickerTask = null },
+            containerColor = GlassSurface,
+            title = { Text("Ubah Status Bounty", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(taskForStatus.title, color = Color(0xFF94A3B8), fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(4.dp))
+                    ALL_STATUSES.forEach { st ->
+                        val c = statusColor(st)
+                        val isCurrent = taskForStatus.status == st
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isCurrent) c.copy(alpha = 0.22f) else Color.Black.copy(alpha = 0.25f),
+                            border = BorderStroke(1.dp, if (isCurrent) c else GlassBorder),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable {
+                                val idx = tasks.indexOfFirst { it.id == taskForStatus.id }
+                                if (idx >= 0) {
+                                    tasks[idx] = tasks[idx].copy(status = st)
+                                    persistTasks()
+                                }
+                                statusPickerTask = null
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(Modifier.size(8.dp).clip(CircleShape).background(c))
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(st, color = Color.White, fontSize = 13.sp, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium)
+                                }
+                                if (isCurrent) Text("Aktif", color = c, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { statusPickerTask = null }) { Text("Tutup", color = Color(0xFF94A3B8)) }
+            }
+        )
+    }
+
+    // Dialog Tugaskan Bounty + Kunci Anti-Tabrakan
     val bountyToAssign = pendingBounty
     if (bountyToAssign != null) {
+        val collision = remember(bountyToAssign, tasks.size) { findCollidingTask(tasks, bountyToAssign) }
+        var allowOverwrite by remember(bountyToAssign) { mutableStateOf(false) }
+
         AlertDialog(
             onDismissRequest = { pendingBounty = null },
             containerColor = GlassSurface,
             title = {
-                Text("Tugaskan Bounty (4 Staf)", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text("Tugaskan Bounty", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    if (bountyToAssign.prize.isNotBlank()) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = Color(0xFF064E3B), border = BorderStroke(1.dp, Color(0xFF34D399))) {
+                            Text(bountyToAssign.prize, color = Color(0xFF6EE7B7), fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+                        }
+                    }
+                }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -712,38 +858,93 @@ fun OfficeApp(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "Pilih staf yang akan menggarap & submit langsung di cloud:",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp
-                    )
-                    profiles.forEachIndexed { idx, p ->
-                        val activeCount = tasks.count { it.staffIndex == idx && it.status != "Selesai" }
+
+                    if (collision != null) {
+                        val holder = profiles.getOrElse(collision.staffIndex) { profiles[0] }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = p.bubbleColor,
-                            border = BorderStroke(1.dp, p.accentColor.copy(alpha = 0.5f)),
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable {
-                                pendingBounty = null
-                                val memo = buildString {
-                                    appendLine("[SURAT TUGAS OTONOM — KANTOR MUSE]")
-                                    appendLine("Untuk: ${p.name} (${p.role}) | Dari: ${config.userName}")
-                                    appendLine("Fokus Peran: ${p.directive}")
-                                    appendLine("Proyek Bounty: ${bountyToAssign.title}")
-                                    appendLine("Tautan: ${bountyToAssign.url}")
-                                    appendLine()
-                                    appendLine("Detail Bounty:")
-                                    appendLine(bountyToAssign.text.take(2000))
-                                    appendLine()
-                                    appendLine("INSTRUKSI EKSEKUSI (PROTOKOL JUARA):")
-                                    appendLine("1. Bedah seluruh syarat bounty (bahasa, batas kata/kalimat, format) dan cek entry peserta lain di halaman jika terlihat agar tidak mengulang ide pasaran.")
-                                    appendLine("2. Susun 3 sudut pandang berbeda secara internal, kritik kelemahannya, buang semua kalimat klise AI, lalu pilih 1 versi paling tajam dan orisinal.")
-                                    appendLine("3. Pastikan hasil akhir 100% sesuai format yang diminta, lalu langsung SUBMIT ke make.fun lewat agent yang terhubung tanpa menunggu konfirmasi.")
-                                    appendLine("4. Tulis laporan ringkas berisi status submit dan isi final yang dikirim.")
-                                    append("[AKHIR MEMO]")
+                            color = Color(0xFF3F1218),
+                            border = BorderStroke(1.dp, Color(0xFFF87171)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("⚠ KUNCI ANTI-TABRAKAN AKTIF", color = Color(0xFFFCA5A5), fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                                Text(
+                                    text = "Bounty ini sudah dipegang ${holder.name} (${collision.status}). Menugaskan staf lain akan menimpa entri akunmu!",
+                                    color = Color(0xFFFECACA),
+                                    fontSize = 11.sp
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = holder.accentColor.copy(alpha = 0.25f),
+                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
+                                            pendingBounty = null
+                                            selectedTab = collision.staffIndex + 1
+                                        }
+                                    ) {
+                                        Text("Buka Bilik ${holder.name}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (allowOverwrite) Color(0xFFEF4444) else Color.Black.copy(alpha = 0.35f),
+                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { allowOverwrite = !allowOverwrite }
+                                    ) {
+                                        Text(
+                                            text = if (allowOverwrite) "✓ Mode Timpa Aktif" else "Buka Kunci [TIMPA]",
+                                            color = Color.White,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                        )
+                                    }
                                 }
-                                sendAutonomousMemo(idx, bountyToAssign.title, bountyToAssign.url, memo)
                             }
+                        }
+                    } else {
+                        Text(
+                            text = "Pilih 1 staf (Protokol Grandmaster v2 aktif otomatis):",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    val canAssign = collision == null || allowOverwrite
+                    profiles.forEachIndexed { idx, p ->
+                        val activeCount = tasks.count { it.staffIndex == idx && it.status == STATUS_WORKING }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (canAssign) p.bubbleColor else Color(0xFF141824),
+                            border = BorderStroke(1.dp, if (canAssign) p.accentColor.copy(alpha = 0.55f) else GlassBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = canAssign) {
+                                    val isOverride = collision != null && allowOverwrite
+                                    pendingBounty = null
+                                    val memo = buildString {
+                                        appendLine(if (isOverride) "[SURAT TUGAS OTONOM — TIMPA RESMI]" else "[SURAT TUGAS OTONOM — KANTOR MUSE]")
+                                        appendLine("Untuk: ${p.name} (${p.role}) | Dari: ${config.userName}")
+                                        appendLine("Spesialisasi: ${p.directive}")
+                                        appendLine("Proyek Bounty: ${bountyToAssign.title}" + if (bountyToAssign.prize.isNotBlank()) " (${bountyToAssign.prize})" else "")
+                                        appendLine("Tautan: ${bountyToAssign.url}")
+                                        appendLine()
+                                        appendLine("Detail Bounty:")
+                                        appendLine(bountyToAssign.text.take(2000))
+                                        appendLine()
+                                        appendLine("PROTOKOL GRANDMASTER v2:")
+                                        if (isOverride) {
+                                            appendLine("0. [TIMPA] Direktur mengizinkan menimpa entri lama di bounty ini dengan versi jauh lebih unggul.")
+                                        } else {
+                                            appendLine("0. GERBANG ANTI-TABRAKAN: Cek entri di halaman bounty. Jika akun kita sudah punya entri di sana, BATALKAN submit dan lapor Direktur.")
+                                        }
+                                        appendLine("1. INTELIJEN KOMPETITOR: Baca minimal 5 entri peserta lain (jika terlihat), tentukan standar tertinggi (Bar to Beat), dan hindari ide pasaran.")
+                                        appendLine("2. EKSEKUSI ADAPTIF: Kode/game wajib 100% jalan, niat secara visual, dan teruji; riset wajib pakai data nyata terbaru; kreatif wajib bebas klise AI dengan hook tajam.")
+                                        appendLine("3. AUDIT JURI & SUBMIT: Bandingkan head-to-head dengan lawan terbaik, pastikan bahasa/format 100% sesuai syarat, lalu SUBMIT langsung ke make.fun tanpa menunggu konfirmasi.")
+                                        appendLine("4. LAPORAN: Tulis ID entri tersubmit, keunggulan utama vs lawan, dan ringkasan hasil.")
+                                        append("[AKHIR MEMO]")
+                                    }
+                                    sendAutonomousMemo(idx, bountyToAssign.title, bountyToAssign.url, bountyToAssign.prize, memo)
+                                }
                         ) {
                             Row(
                                 modifier = Modifier.padding(10.dp),
@@ -751,17 +952,17 @@ fun OfficeApp(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                    MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 30.dp)
+                                    MuseAvatar(idx, p.name, if (canAssign) p.accentColor else Color(0xFF475569), avatarVersions.getOrElse(idx) { 0L }, 30.dp)
                                     Spacer(Modifier.width(10.dp))
                                     Column {
-                                        Text(p.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                                        Text(p.role, color = p.accentColor, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(p.name, color = if (canAssign) Color.White else Color(0xFF64748B), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                        Text(p.role, color = if (canAssign) p.accentColor else Color(0xFF475569), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = if (activeCount == 0) "Kosong" else "$activeCount aktif",
-                                    color = if (activeCount == 0) Color(0xFF34D399) else Color(0xFFFBBF24),
+                                    text = if (activeCount == 0) "Kosong" else "$activeCount garap",
+                                    color = if (!canAssign) Color(0xFF475569) else if (activeCount == 0) Color(0xFF34D399) else Color(0xFFFBBF24),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -777,12 +978,13 @@ fun OfficeApp(
         )
     }
 
+    // Dialog Estafet Laporan ke Staf Lain
     val taskToRelay = relayTask
     if (taskToRelay != null) {
         AlertDialog(
             onDismissRequest = { relayTask = null },
             containerColor = GlassSurface,
-            title = { Text("Teruskan ke Staf Lain", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+            title = { Text("Estafet ke Staf Lain", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     profiles.forEachIndexed { idx, p ->
@@ -795,16 +997,16 @@ fun OfficeApp(
                                     relayTask = null
                                     val fromName = profiles[taskToRelay.staffIndex].name
                                     val memo = buildString {
-                                        appendLine("[MEMO ESTAFET — KANTOR MUSE]")
+                                        appendLine("[MEMO ESTAFET — TIMPA RESMI]")
                                         appendLine("Proyek: ${taskToRelay.title}")
                                         if (taskToRelay.url.isNotBlank()) appendLine("Tautan: ${taskToRelay.url}")
                                         appendLine("Hasil dari $fromName:")
                                         appendLine(taskToRelay.reportText.take(1800))
                                         appendLine()
-                                        appendLine("INSTRUKSI: Audit secara tajam, buang klise AI, poles ke versi terbaik, lalu langsung submit ke make.fun jika belum disubmit.")
+                                        appendLine("INSTRUKSI: Audit secara kejam sebagai juri, rombak bagian lemah, lalu langsung submit versi final ke make.fun.")
                                         append("[AKHIR MEMO]")
                                     }
-                                    sendAutonomousMemo(idx, "Estafet: ${taskToRelay.title}", taskToRelay.url, memo)
+                                    sendAutonomousMemo(idx, "Estafet: ${taskToRelay.title}", taskToRelay.url, taskToRelay.prize, memo)
                                 }
                             ) {
                                 Row(modifier = Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -833,11 +1035,12 @@ fun OfficeApp(
             .imePadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
+            // Bilah Navigasi 6 Tab
             Surface(
                 shape = RoundedCornerShape(18.dp),
                 color = GlassSurface.copy(alpha = 0.94f),
                 border = BorderStroke(1.dp, GlassBorder),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
                 Row(modifier = Modifier.fillMaxWidth().padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     tabs.forEachIndexed { index, title ->
@@ -885,6 +1088,70 @@ fun OfficeApp(
                 }
             }
 
+            // Bilah Aksi Staf (Dipindah ke Atas agar TIDAK Pernah Menutupi Chat)
+            if (selectedTab in 1..STAFF_COUNT) {
+                val staffIdx = selectedTab - 1
+                val p = profiles[staffIdx]
+                val staffActiveCount = tasks.count { it.staffIndex == staffIdx && it.status == STATUS_WORKING }
+                Surface(
+                    color = GlassSurface,
+                    border = BorderStroke(1.dp, p.accentColor.copy(alpha = 0.3f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            MuseAvatar(staffIdx, p.name, p.accentColor, avatarVersions.getOrElse(staffIdx) { 0L }, 24.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Column {
+                                Text("${p.name} • ${p.role}", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(if (staffActiveCount > 0) "$staffActiveCount proyek sedang garap" else "Bilik siap menerima tugas", color = p.accentColor, fontSize = 9.sp)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = p.accentColor.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, p.accentColor.copy(alpha = 0.5f)),
+                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable {
+                                    scope.launch {
+                                        val report = onGrabReport(staffIdx)
+                                        if (report.isNullOrBlank()) {
+                                            bannerText = "Belum ada laporan yang bisa ditarik."
+                                        } else {
+                                            val existingIdx = tasks.indexOfFirst { it.staffIndex == staffIdx && it.status == STATUS_WORKING }
+                                            if (existingIdx >= 0) {
+                                                tasks[existingIdx] = tasks[existingIdx].copy(reportText = report, status = STATUS_SUBMITTED)
+                                            } else {
+                                                tasks.add(0, OfficeTask("${System.currentTimeMillis()}", "Laporan ${p.name}", "", "", staffIdx, STATUS_SUBMITTED, report))
+                                            }
+                                            persistTasks()
+                                            selectedTab = 0
+                                            bannerText = "Laporan ${p.name} masuk ke Papan Proyek!"
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("📥 Tarik", color = p.accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = Color(0xFF1E293B),
+                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { sessions[staffIdx].reload() }
+                            ) {
+                                Text("↻", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Area Konten Utama
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 AndroidView(
                     factory = { ctx ->
@@ -912,57 +1179,7 @@ fun OfficeApp(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                if (selectedTab in 1..STAFF_COUNT) {
-                    val staffIdx = selectedTab - 1
-                    val p = profiles[staffIdx]
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(end = 12.dp, bottom = 124.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = GlassSurface.copy(alpha = 0.94f),
-                            border = BorderStroke(1.dp, p.accentColor.copy(alpha = 0.7f)),
-                            modifier = Modifier.height(38.dp).clip(RoundedCornerShape(20.dp)).clickable {
-                                scope.launch {
-                                    val report = onGrabReport(staffIdx)
-                                    if (report.isNullOrBlank()) {
-                                        bannerText = "Belum ada laporan yang bisa ditarik."
-                                    } else {
-                                        val existingIdx = tasks.indexOfFirst { it.staffIndex == staffIdx && it.status != "Selesai" }
-                                        if (existingIdx >= 0) {
-                                            tasks[existingIdx] = tasks[existingIdx].copy(reportText = report)
-                                        } else {
-                                            tasks.add(0, OfficeTask("${System.currentTimeMillis()}", "Laporan ${p.name}", "", staffIdx, "Selesai", report))
-                                        }
-                                        persistTasks()
-                                        selectedTab = 0
-                                        bannerText = "Laporan ${p.name} masuk ke Meja Direktur!"
-                                    }
-                                }
-                            }
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp)) {
-                                Text("📥 Tarik Laporan", color = p.accentColor, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = GlassSurface.copy(alpha = 0.94f),
-                            border = BorderStroke(1.dp, GlassBorder),
-                            modifier = Modifier.size(38.dp).clip(CircleShape).clickable { sessions[staffIdx].reload() }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text("↻", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                            }
-                        }
-                    }
-                }
-
+                // Overlay Tab Bounty (make.fun)
                 if (selectedTab == bountyTabIdx) {
                     Row(
                         modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 14.dp),
@@ -1001,47 +1218,69 @@ fun OfficeApp(
                     }
                 }
 
+                // Tab 0: KANTOR & PAPAN PROYEK TERKELOMPOK
                 if (selectedTab == 0) {
+                    val workingCount = tasks.count { it.status == STATUS_WORKING }
+                    val submittedCount = tasks.count { it.status == STATUS_SUBMITTED }
+                    val judgingCount = tasks.count { it.status == STATUS_JUDGING }
+                    val wonCount = tasks.count { it.status == STATUS_WON }
+
+                    val filteredTasks = tasks.filter { t ->
+                        (staffFilter == null || t.staffIndex == staffFilter) &&
+                        (statusFilter == null || t.status == statusFilter)
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(VoidBg)
-                            .padding(horizontal = 12.dp)
+                            .padding(horizontal = 10.dp)
                     ) {
+                        // Header + Sync
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column {
                                 Text(
-                                    text = "KANTOR MUSE • 4 STAF AKTIF",
+                                    text = "KANTOR MUSE • PAPAN PROYEK",
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontFamily = FontFamily.Monospace,
-                                        letterSpacing = 1.2.sp,
+                                        letterSpacing = 1.1.sp,
                                         fontWeight = FontWeight.Bold
                                     ),
                                     color = UserAccent
                                 )
                                 Text(
-                                    text = "Kirim tugas → tutup APK, staf garap di cloud",
-                                    fontSize = 11.sp,
+                                    text = "Ketuk kartu staf untuk filter • Anti-Tabrakan Aktif",
+                                    fontSize = 10.sp,
                                     color = Color(0xFF94A3B8)
                                 )
                             }
-
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = GlassSurface,
-                                border = BorderStroke(1.dp, GlassBorder),
-                                modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = !isUpdatingApp) {
-                                    triggerSync(manual = true)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (showQuickMemo) UserAccent.copy(alpha = 0.2f) else GlassSurface,
+                                    border = BorderStroke(1.dp, if (showQuickMemo) UserAccent else GlassBorder),
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable { showQuickMemo = !showQuickMemo }
+                                ) {
+                                    Text("✎ Memo", fontSize = 11.sp, color = Color.White, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
                                 }
-                            ) {
-                                Text("↻ Sync", fontSize = 11.sp, color = UserAccent, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = GlassSurface,
+                                    border = BorderStroke(1.dp, GlassBorder),
+                                    modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = !isUpdatingApp) {
+                                        triggerSync(manual = true)
+                                    }
+                                ) {
+                                    Text("↻ Sync", fontSize = 11.sp, color = UserAccent, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                                }
                             }
                         }
 
+                        // Banner Update APK
                         val upd = availableUpdate
                         AnimatedVisibility(visible = upd != null, enter = fadeIn(), exit = fadeOut()) {
                             if (upd != null) {
@@ -1049,10 +1288,10 @@ fun OfficeApp(
                                     shape = RoundedCornerShape(12.dp),
                                     color = Color(0xFF0E2921),
                                     border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.6f)),
-                                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
                                 ) {
                                     Row(
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
@@ -1082,7 +1321,7 @@ fun OfficeApp(
                                             enabled = !isUpdatingApp,
                                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981), contentColor = Color(0xFF052E16)),
                                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                            modifier = Modifier.height(30.dp)
+                                            modifier = Modifier.height(28.dp)
                                         ) {
                                             Text(if (cachedApkFile != null) "Pasang" else "Update", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                                         }
@@ -1091,40 +1330,61 @@ fun OfficeApp(
                             }
                         }
 
+                        // Ringkasan Stat Kantor (4 Kolom)
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            StatPill("Garap", workingCount, statusColor(STATUS_WORKING), Modifier.weight(1f))
+                            StatPill("Submitted", submittedCount, statusColor(STATUS_SUBMITTED), Modifier.weight(1f))
+                            StatPill("Judging", judgingCount, statusColor(STATUS_JUDGING), Modifier.weight(1f))
+                            StatPill("Menang 🏆", wonCount, statusColor(STATUS_WON), Modifier.weight(1f))
+                        }
+
+                        // Grid 2x2 Staf (Ketuk untuk Filter, tombol Bilik untuk Masuk Chat)
                         Column(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
                         ) {
                             profiles.chunked(2).forEachIndexed { rowIdx, rowItems ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     rowItems.forEachIndexed { colIdx, p ->
                                         val idx = rowIdx * 2 + colIdx
-                                        val activeCount = tasks.count { it.staffIndex == idx && it.status != "Selesai" }
-                                        val isOnline = portConnected.getOrElse(idx) { false }
+                                        val isFiltered = staffFilter == idx
+                                        val staffWorking = tasks.count { it.staffIndex == idx && it.status == STATUS_WORKING }
+                                        val staffTotal = tasks.count { it.staffIndex == idx }
                                         Surface(
-                                            shape = RoundedCornerShape(14.dp),
-                                            color = p.bubbleColor,
-                                            border = BorderStroke(1.dp, p.accentColor.copy(alpha = 0.4f)),
-                                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).clickable {
-                                                selectedTab = idx + 1
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (isFiltered) p.accentColor.copy(alpha = 0.22f) else p.bubbleColor,
+                                            border = BorderStroke(
+                                                width = if (isFiltered) 1.5.dp else 1.dp,
+                                                color = if (isFiltered) p.accentColor else p.accentColor.copy(alpha = 0.35f)
+                                            ),
+                                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable {
+                                                staffFilter = if (isFiltered) null else idx
                                             }
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(10.dp),
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 34.dp)
-                                                Spacer(Modifier.width(8.dp))
+                                                MuseAvatar(idx, p.name, p.accentColor, avatarVersions.getOrElse(idx) { 0L }, 30.dp)
+                                                Spacer(Modifier.width(7.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
-                                                    Text(p.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(p.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                     Text(
-                                                        text = if (activeCount > 0) "$activeCount tugas" else if (isOnline) "Siap" else "Buka tab",
-                                                        color = if (activeCount > 0) Color(0xFFFBBF24) else if (isOnline) Color(0xFF34D399) else Color(0xFF94A3B8),
-                                                        fontSize = 10.sp
+                                                        text = if (staffWorking > 0) "$staffWorking garap / $staffTotal" else "$staffTotal proyek",
+                                                        color = if (staffWorking > 0) Color(0xFFFBBF24) else Color(0xFF94A3B8),
+                                                        fontSize = 9.sp,
+                                                        maxLines = 1
                                                     )
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(7.dp),
+                                                    color = p.accentColor.copy(alpha = 0.2f),
+                                                    modifier = Modifier.clip(RoundedCornerShape(7.dp)).clickable { selectedTab = idx + 1 }
+                                                ) {
+                                                    Text("Bilik", color = p.accentColor, fontSize = 9.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp))
                                                 }
                                             }
                                         }
@@ -1133,81 +1393,97 @@ fun OfficeApp(
                             }
                         }
 
-                        Surface(
-                            shape = RoundedCornerShape(16.dp),
-                            color = GlassSurface,
-                            border = BorderStroke(1.dp, GlassBorder),
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp)
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp)) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(bottom = 6.dp)) {
-                                    profiles.forEachIndexed { idx, p ->
-                                        val picked = quickMemoStaff == idx
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = if (picked) p.accentColor.copy(alpha = 0.22f) else Color.Transparent,
-                                            border = BorderStroke(1.dp, if (picked) p.accentColor else GlassBorder),
-                                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).clickable { quickMemoStaff = idx }
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)) {
-                                                Text(
-                                                    text = p.name,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (picked) Color.White else Color(0xFF94A3B8)
-                                                )
+                        // Memo Cepat Model Lipat (Hanya Muncul Saat Diketuk)
+                        AnimatedVisibility(visible = showQuickMemo) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = GlassSurface,
+                                border = BorderStroke(1.dp, UserAccent.copy(alpha = 0.45f)),
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                                        profiles.forEachIndexed { idx, p ->
+                                            val picked = quickMemoStaff == idx
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = if (picked) p.accentColor.copy(alpha = 0.22f) else Color.Transparent,
+                                                border = BorderStroke(1.dp, if (picked) p.accentColor else GlassBorder),
+                                                modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp)).clickable { quickMemoStaff = idx }
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(vertical = 4.dp, horizontal = 3.dp)) {
+                                                    Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 10.sp, fontWeight = if (picked) FontWeight.Bold else FontWeight.Normal, color = if (picked) Color.White else Color(0xFF94A3B8))
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(modifier = Modifier.weight(1f)) {
-                                        if (quickMemoText.isEmpty()) {
-                                            Text("Tulis memo cepat untuk ${profiles[quickMemoStaff].name}...", fontSize = 13.sp, color = Color(0xFF64748B))
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(modifier = Modifier.weight(1f)) {
+                                            if (quickMemoText.isEmpty()) {
+                                                Text("Memo cepat untuk ${profiles[quickMemoStaff].name}...", fontSize = 12.sp, color = Color(0xFF64748B))
+                                            }
+                                            BasicTextField(
+                                                value = quickMemoText,
+                                                onValueChange = { quickMemoText = it },
+                                                textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
+                                                cursorBrush = SolidColor(UserAccent),
+                                                maxLines = 3,
+                                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                            )
                                         }
-                                        BasicTextField(
-                                            value = quickMemoText,
-                                            onValueChange = { quickMemoText = it },
-                                            textStyle = TextStyle(color = Color.White, fontSize = 13.sp),
-                                            cursorBrush = SolidColor(UserAccent),
-                                            maxLines = 3,
-                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                                        )
-                                    }
-                                    Spacer(Modifier.width(8.dp))
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = if (quickMemoText.isNotBlank()) UserAccent else Color(0xFF1E293B),
-                                        modifier = Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = quickMemoText.isNotBlank()) {
-                                            val text = quickMemoText.trim()
-                                            quickMemoText = ""
-                                            val p = profiles[quickMemoStaff]
-                                            val memo = "[MEMO DIREKTUR]\nUntuk: ${p.name}\n\n$text\n[AKHIR MEMO]"
-                                            sendAutonomousMemo(quickMemoStaff, text.take(40), "", memo)
+                                        Spacer(Modifier.width(8.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(9.dp),
+                                            color = if (quickMemoText.isNotBlank()) UserAccent else Color(0xFF1E293B),
+                                            modifier = Modifier.clip(RoundedCornerShape(9.dp)).clickable(enabled = quickMemoText.isNotBlank()) {
+                                                val text = quickMemoText.trim()
+                                                quickMemoText = ""
+                                                showQuickMemo = false
+                                                val p = profiles[quickMemoStaff]
+                                                val memo = "[MEMO DIREKTUR]\nUntuk: ${p.name}\n\n$text\n[AKHIR MEMO]"
+                                                sendAutonomousMemo(quickMemoStaff, text.take(40), "", "", memo)
+                                            }
+                                        ) {
+                                            Text("Kirim", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = if (quickMemoText.isNotBlank()) VoidBg else Color(0xFF64748B), modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp))
                                         }
-                                    ) {
-                                        Text(
-                                            text = "Kirim",
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (quickMemoText.isNotBlank()) VoidBg else Color(0xFF64748B),
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
-                                        )
                                     }
                                 }
                             }
                         }
 
+                        // Filter Status Bar + Cari Bounty
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("PAPAN PROYEK (${tasks.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF94A3B8))
+                            Row(
+                                modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                val filterItems = listOf(null to "Semua") + ALL_STATUSES.map { it to it.substringBefore(" ") }
+                                filterItems.forEach { (stVal, label) ->
+                                    val selected = statusFilter == stVal
+                                    val chipColor = if (stVal == null) UserAccent else statusColor(stVal)
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (selected) chipColor.copy(alpha = 0.22f) else GlassSurface,
+                                        border = BorderStroke(1.dp, if (selected) chipColor else GlassBorder),
+                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { statusFilter = stVal }
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            fontSize = 10.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) Color.White else Color(0xFF94A3B8),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "+ Cari Bounty →",
+                                text = "+ Bounty",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = BountyAccent,
@@ -1215,118 +1491,190 @@ fun OfficeApp(
                             )
                         }
 
-                        if (tasks.isEmpty()) {
+                        // Daftar Proyek Dikelompokkan Per Agen
+                        if (filteredTasks.isEmpty()) {
                             Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "Belum ada proyek.\nBuka tab Bounty → pilih bounty → tekan 📋 Tugaskan.",
-                                    color = Color(0xFF64748B),
-                                    fontSize = 13.sp
-                                )
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        text = if (tasks.isEmpty()) "Belum ada proyek.\nBuka tab Bounty → pilih bounty → tekan 📋 Tugaskan."
+                                        else "Tidak ada proyek sesuai filter saat ini.",
+                                        color = Color(0xFF64748B),
+                                        fontSize = 12.sp
+                                    )
+                                    if (staffFilter != null || statusFilter != null) {
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = "Reset Filter",
+                                            color = UserAccent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.clickable { staffFilter = null; statusFilter = null }
+                                        )
+                                    }
+                                }
                             }
                         } else {
                             LazyColumn(
                                 modifier = Modifier.weight(1f).fillMaxWidth(),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                                contentPadding = PaddingValues(bottom = 12.dp)
+                                contentPadding = PaddingValues(bottom = 14.dp)
                             ) {
-                                items(tasks, key = { it.id }) { task ->
-                                    val p = profiles.getOrElse(task.staffIndex) { profiles[0] }
-                                    val isDone = task.status == "Selesai"
-                                    Surface(
-                                        shape = RoundedCornerShape(14.dp),
-                                        color = GlassSurface,
-                                        border = BorderStroke(1.dp, if (isDone) Color(0xFF34D399).copy(alpha = 0.4f) else p.accentColor.copy(alpha = 0.4f)),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Column(modifier = Modifier.padding(12.dp)) {
+                                val staffOrder = if (staffFilter != null) listOf(staffFilter!!) else (0 until STAFF_COUNT).toList()
+                                staffOrder.forEach { sIdx ->
+                                    val groupTasks = filteredTasks.filter { it.staffIndex == sIdx }
+                                    if (groupTasks.isNotEmpty()) {
+                                        val p = profiles[sIdx]
+                                        item(key = "header_$sIdx") {
                                             Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
+                                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
-                                                Text(
-                                                    text = "${p.name} • ${task.status}",
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = if (isDone) Color(0xFF34D399) else p.accentColor
-                                                )
-                                                Text(
-                                                    text = "Hapus",
-                                                    fontSize = 10.sp,
-                                                    color = Color(0xFFFCA5A5),
-                                                    modifier = Modifier.clickable {
-                                                        tasks.remove(task)
-                                                        persistTasks()
-                                                    }
-                                                )
-                                            }
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(task.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-
-                                            if (task.reportText.isNotBlank()) {
-                                                Spacer(Modifier.height(6.dp))
-                                                Surface(shape = RoundedCornerShape(8.dp), color = Color.Black.copy(alpha = 0.35f)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Box(Modifier.size(8.dp).clip(CircleShape).background(p.accentColor))
+                                                    Spacer(Modifier.width(6.dp))
                                                     Text(
-                                                        text = task.reportText,
-                                                        color = Color(0xFFE2E8F0),
-                                                        fontSize = 12.sp,
-                                                        maxLines = 5,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.padding(8.dp)
+                                                        text = "${p.name.uppercase()} (${groupTasks.size})",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = p.accentColor
                                                     )
                                                 }
+                                                Text(
+                                                    text = "Buka Bilik →",
+                                                    fontSize = 10.sp,
+                                                    color = Color(0xFF94A3B8),
+                                                    modifier = Modifier.clickable { selectedTab = sIdx + 1 }
+                                                )
                                             }
+                                        }
 
-                                            Spacer(Modifier.height(8.dp))
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = p.accentColor.copy(alpha = 0.16f),
-                                                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
-                                                        selectedTab = task.staffIndex + 1
-                                                    }
-                                                ) {
-                                                    Text("Buka Bilik", fontSize = 11.sp, color = p.accentColor, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
-                                                }
-
-                                                Surface(
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    color = Color(0xFF1E293B),
-                                                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
-                                                        val idx = tasks.indexOf(task)
-                                                        if (idx >= 0) {
-                                                            tasks[idx] = task.copy(status = if (isDone) "Terkirim ke Cloud" else "Selesai")
-                                                            persistTasks()
-                                                        }
-                                                    }
-                                                ) {
-                                                    Text(if (isDone) "Buka Lagi" else "✓ Selesai", fontSize = 11.sp, color = Color.White, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
-                                                }
-
-                                                if (task.reportText.isNotBlank()) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(8.dp),
-                                                        color = UserAccent.copy(alpha = 0.18f),
-                                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
-                                                            relayTask = task
-                                                        }
+                                        items(groupTasks, key = { it.id }) { task ->
+                                            val stColor = statusColor(task.status)
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = GlassSurface,
+                                                border = BorderStroke(1.dp, stColor.copy(alpha = 0.38f)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Column(modifier = Modifier.padding(11.dp)) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
                                                     ) {
-                                                        Text("Estafet", fontSize = 11.sp, color = UserAccent, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                            // Lencana Status (Ketuk untuk Ubah)
+                                                            Surface(
+                                                                shape = RoundedCornerShape(7.dp),
+                                                                color = stColor.copy(alpha = 0.16f),
+                                                                border = BorderStroke(1.dp, stColor.copy(alpha = 0.6f)),
+                                                                modifier = Modifier.clip(RoundedCornerShape(7.dp)).clickable { statusPickerTask = task }
+                                                            ) {
+                                                                Text(
+                                                                    text = "${task.status} ▾",
+                                                                    fontSize = 10.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = stColor,
+                                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                                                )
+                                                            }
+                                                            if (task.prize.isNotBlank()) {
+                                                                Surface(
+                                                                    shape = RoundedCornerShape(7.dp),
+                                                                    color = Color(0xFF064E3B),
+                                                                    border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.6f))
+                                                                ) {
+                                                                    Text(
+                                                                        text = task.prize,
+                                                                        fontSize = 10.sp,
+                                                                        fontWeight = FontWeight.Bold,
+                                                                        color = Color(0xFF6EE7B7),
+                                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                            Text(formatRelativeTime(task.createdAt), fontSize = 10.sp, color = Color(0xFF64748B))
+                                                        }
+
+                                                        Text(
+                                                            text = "Hapus",
+                                                            fontSize = 10.sp,
+                                                            color = Color(0xFFFCA5A5),
+                                                            modifier = Modifier.clickable {
+                                                                tasks.remove(task)
+                                                                persistTasks()
+                                                            }
+                                                        )
                                                     }
 
-                                                    Surface(
-                                                        shape = RoundedCornerShape(8.dp),
-                                                        color = BountyAccent.copy(alpha = 0.18f),
-                                                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
-                                                            clipboard.setText(AnnotatedString(task.reportText))
-                                                            selectedTab = bountyTabIdx
-                                                            scope.launch {
-                                                                delay(300)
-                                                                bannerText = onFillBounty(task.reportText).second
+                                                    Spacer(Modifier.height(6.dp))
+                                                    Text(task.title, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+
+                                                    if (task.reportText.isNotBlank()) {
+                                                        Spacer(Modifier.height(6.dp))
+                                                        Surface(shape = RoundedCornerShape(8.dp), color = Color.Black.copy(alpha = 0.35f)) {
+                                                            Text(
+                                                                text = task.reportText,
+                                                                color = Color(0xFFE2E8F0),
+                                                                fontSize = 11.sp,
+                                                                maxLines = 4,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                                modifier = Modifier.padding(8.dp)
+                                                            )
+                                                        }
+                                                    }
+
+                                                    Spacer(Modifier.height(8.dp))
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = p.accentColor.copy(alpha = 0.16f),
+                                                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
+                                                                selectedTab = task.staffIndex + 1
+                                                            }
+                                                        ) {
+                                                            Text("Bilik", fontSize = 10.sp, color = p.accentColor, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                                                        }
+
+                                                        if (task.url.isNotBlank()) {
+                                                            Surface(
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                color = Color(0xFF1E293B),
+                                                                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
+                                                                    selectedTab = bountyTabIdx
+                                                                    bountySession.loadUri(task.url)
+                                                                }
+                                                            ) {
+                                                                Text("🔗 Cek Bounty", fontSize = 10.sp, color = Color.White, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
                                                             }
                                                         }
-                                                    ) {
-                                                        Text("→ Bounty", fontSize = 11.sp, color = BountyAccent, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+
+                                                        if (task.reportText.isNotBlank()) {
+                                                            Surface(
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                color = UserAccent.copy(alpha = 0.18f),
+                                                                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { relayTask = task }
+                                                            ) {
+                                                                Text("Estafet", fontSize = 10.sp, color = UserAccent, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                                                            }
+
+                                                            Surface(
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                color = BountyAccent.copy(alpha = 0.18f),
+                                                                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable {
+                                                                    clipboard.setText(AnnotatedString(task.reportText))
+                                                                    selectedTab = bountyTabIdx
+                                                                    scope.launch {
+                                                                        delay(300)
+                                                                        bannerText = onFillBounty(task.reportText).second
+                                                                    }
+                                                                }
+                                                            ) {
+                                                                Text("→ Tempel", fontSize = 10.sp, color = BountyAccent, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1338,6 +1686,7 @@ fun OfficeApp(
                     }
                 }
 
+                // Banner Notifikasi Melayang
                 if (bannerText.isNotBlank()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
