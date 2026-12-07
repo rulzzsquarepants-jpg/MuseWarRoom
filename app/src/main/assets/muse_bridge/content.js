@@ -209,6 +209,15 @@ async function syncMuseAvatar(museName) {
   }
 }
 
+function extractPrize(rawText) {
+  const head = (rawText || '').slice(0, 700);
+  const dollarMatch = head.match(/\$\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?/);
+  if (dollarMatch) return dollarMatch[0].replace(/\s+/g, '');
+  const usdcMatch = head.match(/\b\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\s*USDC\b/i);
+  if (usdcMatch) return usdcMatch[0].toUpperCase();
+  return '';
+}
+
 function scrapeBountyPage() {
   const h1 = document.querySelector('h1');
   const title = (h1?.innerText || document.title || 'Bounty make.fun').trim();
@@ -217,6 +226,7 @@ function scrapeBountyPage() {
   return {
     title,
     url: window.location.href,
+    prize: extractPrize(rawText),
     text: rawText.slice(0, 2800)
   };
 }
@@ -328,6 +338,7 @@ function handleNativeMessage(msg) {
       type: 'bounty_scraped',
       title: data.title,
       url: data.url,
+      prize: data.prize,
       text: data.text
     });
     return;
